@@ -15,6 +15,7 @@ from tilelang.tenstorrent.pipeline import TenstorrentPassPipelineBody
 from tilelang.tenstorrent.transform import VerifyTenstorrentDeviceIR
 from tvm import ir, tirx
 
+from testing.python.tenstorrent._support.device_ir import replace_dfb
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase4_compute import (
     cast_program,
     elementwise_program,
@@ -114,14 +115,12 @@ def run_device(mod, inputs):
     VerifyTenstorrentDeviceIR()(mod)
     loops = [func.body for func in mod.functions.values() if isinstance(func.body, tirx.For)]
     if loops:
-        from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_phase2_device_ir import _replace_dfb
-
         iteration = ir.load_json(ir.save_json(mod))
         for global_var, func in list(iteration.functions.items()):
             if isinstance(func.body, tirx.For):
                 iteration[global_var] = func.with_body(func.body.body, func.span)
         iteration = iteration.with_attr(
-            "tt.dfb_table", [_replace_dfb(dfb, transaction_count_or_loop_relation=1) for dfb in iteration.attrs["tt.dfb_table"]]
+            "tt.dfb_table", [replace_dfb(dfb, transaction_count_or_loop_relation=1) for dfb in iteration.attrs["tt.dfb_table"]]
         )
         # New publication epoch each iteration; a wait cannot reuse an old value.
         result = inputs

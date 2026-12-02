@@ -14,7 +14,7 @@ from testing.python.tenstorrent.device_ir.test_tilelang_tenstorrent_compute_valu
     check_rejected,
     rewrite_calls,
 )
-from testing.python.tenstorrent._support.reference import _calls, _with_core_statements
+from testing.python.tenstorrent._support.reference import _calls
 from testing.python.tenstorrent.frontend.test_tilelang_tenstorrent_frontend02 import TARGET
 
 
@@ -162,54 +162,6 @@ def test_operation_diagnostic_identifies_symbol_resource_and_source():
     assert ir.save_json(malformed) == before
 
 
-@pytest.mark.skip(reason="v04 DFB IDs name logical resources; Core instances are keyed by (dfb_id, core)")
-def test_value_cannot_borrow_foreign_core_dfb():
-    @T.prim_func
-    def main(A: T.Tensor((64, 32), "float32"), C: T.Tensor((64, 32), "float32")):
-        with T.Kernel(2, 1, threads=1) as (x, y):
-            a = T.alloc_shared((32, 32), "float32", annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 1})
-            f = T.alloc_fragment((32, 32), "float32")
-            T.copy(A[x * 32 : (x + 1) * 32, :], a)
-            for i, j in T.Tiles(32, 32):
-                f[i, j] = a[i, j] * 2
-            T.copy(f, C[x * 32 : (x + 1) * 32, :])
-
-    mod = D.expand_current_device_tables(lower_tenstorrent_ir(tvm.IRModule({"main": main}), TARGET))
-    for global_var, function in list(mod.functions.items()):
-        if str(function.attrs["tt.kernel_slot"]) == "trisc":
-            concrete = [tirx.Evaluate(call) for call in _calls(function.body)]
-            mod.update_func(global_var, _with_core_statements(function, concrete))
-    dfbs = {int(dfb.dfb_id): dfb for dfb in mod.attrs["tt.dfb_table"]}
-    changed = False
-
-    def edit(call):
-        nonlocal changed
-        if changed or call.op.name != "tl.tt.compute_value" or len(call.args) != 2:
-            return None
-        changed = True
-        source = dfbs[int(call.args[1])]
-        remote = next(
-            identifier
-            for identifier, dfb in dfbs.items()
-            if int(dfb.consumer_domain.begin.x) != int(source.consumer_domain.begin.x) and str(dfb.producer_slot) == "ncrisc"
-        )
-        attrs = dict(call.annotations)
-
-        def replace_load(node):
-            if node.op.name == "tl.tt.dfb_load":
-                return tirx.Call(node.dtype, node.op, [tirx.IntImm("int64", remote)], node.annotations, node.span)
-            return None
-
-        attrs["tt.expression"] = tirx.stmt_functor.ir_transform(
-            tirx.Evaluate(attrs["tt.expression"]), None, replace_load, ["tirx.Call"]
-        ).value
-        return tirx.Call(call.dtype, call.op, [call.args[0], tirx.IntImm("int64", remote)], attrs, call.span)
-
-    malformed = rewrite_calls(mod, edit)
-    assert changed
-    check_rejected(malformed, "borrows a DFB owned by another Core")
-
-
 def test_pipeline_value_cannot_yield_the_stale_entry_epoch():
     @T.prim_func
     def main(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
@@ -269,40 +221,6 @@ def test_pipeline_stream_contract_cannot_be_forged(mutation):
         mod.with_attr("tt.dfb_storage_groups", groups),
         "transaction count disagrees|IDs must be dense",
     )
-
-
-@pytest.mark.skip(reason="legacy PipeNet pipeline is not an active v04 Lower input")
-def test_pipe_payload_cannot_cross_pipeline_epochs():
-    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_composition import (
-        lower,
-        pipeline_pipe_values,
-    )
-    from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_phase6_resources import replace_transfer
-
-    mod = lower(pipeline_pipe_values())
-    transfers = list(mod.attrs["tt.pipe_transfer_table"])
-    transfers[1] = replace_transfer(transfers[1], destination_dfb_id=transfers[2].destination_dfb_id)
-    check_rejected(mod.with_attr("tt.pipe_transfer_table", transfers), "crosses pipeline iterations")
-
-
-@pytest.mark.skip(reason="legacy per-Core PipeNet storage pool schema")
-def test_pipeline_pool_cannot_reuse_another_cores_storage():
-    from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_composition import (
-        lower,
-        pipeline_pipe_values,
-    )
-
-    mod = lower(pipeline_pipe_values())
-    relations = {int(key): list(value) for key, value in mod.attrs["tt.pipeline_relations"].items()}
-    groups = {str(key): value for key, value in mod.attrs["tt.dfb_storage_groups"].items()}
-    by_core = {}
-    for dfb in mod.attrs["tt.dfb_table"]:
-        identifier = int(dfb.dfb_id)
-        if int(relations[identifier][0]) == 1:
-            by_core.setdefault(int(dfb.producer_domain.begin.x), identifier)
-    left, right = str(by_core[0]), str(by_core[1])
-    groups[left], groups[right] = groups[right], groups[left]
-    check_rejected(mod.with_attr("tt.dfb_storage_groups", groups), "generations disagree")
 
 
 @pytest.mark.parametrize("hidden_state", ["init", "allocation"])

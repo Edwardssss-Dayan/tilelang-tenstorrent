@@ -8,11 +8,8 @@ from tilelang import tvm
 from tilelang.tenstorrent import device_ir as D, transform
 from tvm import ir, tirx
 
+from testing.python.tenstorrent._support.device_ir import functions_by_slot
 from testing.python.tenstorrent._support.reference import _calls, _with_core_statements
-from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_phase2_device_ir import (
-    _lower_add,
-    _slots,
-)
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase4_compute import (
     elementwise_program,
 )
@@ -23,6 +20,7 @@ from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase5_pipeline 
 from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_phase4_semantics import (
     lower,
 )
+from testing.python.tenstorrent.workloads.elementwise_add import make_elementwise_add
 
 
 def pipeline(stages=2, extent=3, capacity=None):
@@ -38,7 +36,7 @@ def statements(mod, slot):
     return [
         tirx.Evaluate(call)
         for call in _calls(
-            _slots(mod)[slot].body,
+            functions_by_slot(mod)[slot].body,
             collapse_resource_refs=False,
         )
     ]
@@ -235,7 +233,7 @@ def test_l1_budget_counts_streams_once_and_has_exact_boundary():
     rejected(mod.with_attr("tt.l1_capacity_bytes", 0), "must be positive")
 
 
-def test_legacy_v2_explicit_l1_budget():
+def test_elementwise_explicit_l1_budget():
     mod = lower(elementwise_program())
     rejected(
         mod.with_attr("tt.l1_capacity_bytes", 1),
@@ -244,8 +242,8 @@ def test_legacy_v2_explicit_l1_budget():
     transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.l1_capacity_bytes", 1 << 30))
 
 
-def test_legacy_v1_explicit_l1_budget(monkeypatch):
-    mod = _lower_add(monkeypatch)
+def test_add_explicit_l1_budget():
+    mod = lower(make_elementwise_add(32, 32, core_rows=1))
     rejected(
         mod.with_attr("tt.l1_capacity_bytes", 1),
         "L1 logical payload lower bound.*exceeds",

@@ -6,13 +6,14 @@ from tvm import ir, tirx
 from tvm.ir import Op
 from tilelang.tenstorrent import transform
 from tilelang.tenstorrent.pipeline import TENSTORRENT_LOWER_PASS_ORDER
-from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase2_form import add_fp32
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase1_pipeline import phase1_noop
+from testing.python.tenstorrent.workloads.elementwise_add import make_elementwise_add
 
 TARGET = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+ADD_FP32 = make_elementwise_add(32, 32, core_rows=1, dtype="float32")
 
 
-def before_formation(frontend=add_fp32):
+def before_formation(frontend=ADD_FP32):
     mod = tirx.transform.BindTarget(TARGET)(tvm.IRModule({"main": frontend}))
     for name in TENSTORRENT_LOWER_PASS_ORDER:
         if name == "FormTenstorrentDeviceProgram":
@@ -77,7 +78,7 @@ def test_nested_unsupported_is_reported_before_formation(expression, reason):
     assert ir.save_json(mod) == before
 
 
-@pytest.mark.parametrize("frontend", [add_fp32, phase1_noop])
+@pytest.mark.parametrize("frontend", [ADD_FP32, phase1_noop])
 @pytest.mark.parametrize("value", [None, 0, 2])
 def test_all_inputs_require_normalized_topology(frontend, value):
     mod = before_formation(frontend)

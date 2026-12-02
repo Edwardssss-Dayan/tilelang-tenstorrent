@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-import tilelang
 from tilelang import tvm
 from tilelang.backend import create_backend_context, get_backend
 from tilelang.tenstorrent import execution_backend
@@ -120,27 +119,3 @@ def test_tenstorrent_pipeline_forms_phase1_device_ir(monkeypatch):
         "ncrisc",
         "brisc",
     }
-
-
-@pytest.mark.skip(reason="TTL codegen still consumes the legacy Device schema; this change is Lower-only")
-def test_tenstorrent_compile_reports_missing_ttl_compiler(monkeypatch):
-    monkeypatch.setattr(execution_backend.importlib.util, "find_spec", lambda _: object())
-
-    @T.prim_func
-    def main(A: T.Tensor((32, 32), "float32")):
-        with T.Kernel(1, 1, threads=1):
-            T.evaluate(0)
-
-    from tilelang.tenstorrent.ttl_codegen import module
-
-    def missing_bindings():
-        raise ImportError("Tenstorrent TTL codegen requires the TT-Lang compiler Python bindings")
-
-    monkeypatch.setattr(module, "load_bindings", missing_bindings)
-    with pytest.raises(ImportError, match="requires the TT-Lang compiler Python bindings"):
-        tilelang.compile(
-            main,
-            target={"kind": "tenstorrent", "arch": "wormhole_b0"},
-            target_host="c",
-            execution_backend="ttnn",
-        )
