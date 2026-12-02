@@ -2781,6 +2781,8 @@ private:
                                  int64_t occurrence, int64_t source_rank,
                                  const Span &span) {
     const Buffer &source = payload->buffer;
+    const TTBufferMetadata &payload_metadata =
+        RequireMetadata(metadata_, source, "collective payload");
     Buffer storage = decl_buffer(
         source->shape, source->dtype,
         "tt_collective_" + std::to_string(site) + "_" +
@@ -2797,7 +2799,8 @@ private:
         "collective.temp." + std::to_string(generated_collective_buffers_),
         storage, "logical_dfb_candidate", std::nullopt, tile_shape, tile_grid,
         "interleaved", std::nullopt, Integer(1), std::nullopt, std::nullopt,
-        "inferred", "inferred", "unset", "inferred", span);
+        "inferred", "inferred", "unset", "inferred", span,
+        payload_metadata->storage_format);
     metadata_.emplace(storage, metadata);
     return storage;
   }
@@ -2827,7 +2830,8 @@ private:
         "transport.temp." + name, storage, "logical_dfb_candidate",
         std::nullopt, metadata->tile_shape, metadata->tile_grid_shape,
         "interleaved", std::nullopt, metadata->dfb_block_count, std::nullopt,
-        std::nullopt, "inferred", "inferred", "unset", "inferred", span);
+        std::nullopt, "inferred", "inferred", "unset", "inferred", span,
+        metadata->storage_format);
     metadata_.emplace(storage, transport);
     cache.emplace(key, std::make_pair(storage, transport));
     return storage;
@@ -3415,6 +3419,22 @@ public:
 
   PrimExpr VisitExpr_(const CallNode *op) final {
     Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+    if (call->op.same_as(tenstorrent::dfb_local_copy()) ||
+        call->op.same_as(tenstorrent::dfb_gather_copy()) ||
+        call->op.same_as(tenstorrent::dfb_collective_reduce())) {
+      auto site = call->annotations.Get("tt.communication_site");
+      if (site.has_value()) {
+        int64_t id = Downcast<Integer>(site.value())->value;
+        auto found = identities_->lower_bound({id, 0});
+        if (found != identities_->end() && found->first.first == id) {
+          auto annotations = call->annotations;
+          annotations.Set("tt.communication_pipe_net",
+                          Integer(found->second.first));
+          return Call(call->dtype, call->op, call->args, annotations,
+                      call->span);
+        }
+      }
+    }
     if (!call->op.same_as(tenstorrent::dfb_pipe_send_record()) &&
         !call->op.same_as(tenstorrent::dfb_pipe_recv_record()) &&
         !call->op.same_as(tenstorrent::dfb_pipe_wait_record()))
@@ -4978,6 +4998,11 @@ void VerifyFormationOperations(const Stmt &body) {
         auto expr = expression.value().as<PrimExpr>();
         if (!expr.has_value())
           ThrowMalformed("tile_compute has invalid expression");
+        if (kind->value != "fill" &&
+            HasUnsupportedIntegerMaterialization(expr.value()))
+          ThrowUnsupported(
+              "integer literal materialization and casts involving "
+              "integer tiles are unsupported");
         FormationExpressionVerifier()(expr.value());
       } else if (kind->value == "elementwise" || kind->value == "fill" ||
                  kind->value == "typecast") {

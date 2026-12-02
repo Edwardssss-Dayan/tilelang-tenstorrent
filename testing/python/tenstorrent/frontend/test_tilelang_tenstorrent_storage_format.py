@@ -27,6 +27,67 @@ def program(input_format, output_format):
     return main
 
 
+def communication_program(storage_format, computed):
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), "bfloat16"), C: T.Tensor((32, 32), "bfloat16")):
+        T.annotate_storage_format({A: storage_format, C: storage_format})
+        with T.Kernel(2, 1, threads=1) as (x, _y):
+            a = T.alloc_shared((32, 32), "bfloat16", annotations={"tt.storage_format": storage_format})
+            src = T.alloc_shared((32, 32), "bfloat16", annotations={"tt.storage_format": storage_format})
+            dst = T.alloc_shared((32, 32), "bfloat16", annotations={"tt.storage_format": storage_format})
+            if x == 0:
+                if computed:
+                    T.copy(A, a)
+                    for i, j in T.Tiles(src):
+                        src[i, j] = a[i, j] + a[i, j]
+                else:
+                    T.copy(A, src)
+            T.comm.transfer(src=src, dst=dst, src_core=(0, 0), dst_cores=(1, 0))
+            if x == 1:
+                T.copy(dst, C)
+
+    return main
+
+
+@pytest.mark.parametrize("storage_format", ["bfp_bf8", "bfp_bf4"])
+@pytest.mark.parametrize("computed", [False, True])
+def test_communication_preserves_physical_storage(storage_format, computed):
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    mod = TenstorrentPassPipelineBody(tvm.IRModule({"main": communication_program(storage_format, computed)}), target)
+    expanded = D.expand_current_device_tables(mod)
+    assert {str(d.storage_format) for d in expanded.attrs["tt.dfb_table"]} == {storage_format}
+    transform.VerifyTenstorrentDeviceIR()(mod)
+
+
+def collective_program(storage_format, gather):
+    output_rows = 128 if gather else 64
+
+    @T.prim_func
+    def main(A: T.Tensor((64, 32), "bfloat16"), C: T.Tensor((output_rows, 32), "bfloat16")):
+        T.annotate_storage_format({A: storage_format, C: storage_format})
+        with T.Kernel(2, 1, threads=1) as (x, _y):
+            src = T.alloc_shared((32, 32), "bfloat16", annotations={"tt.storage_format": storage_format})
+            dst = T.alloc_shared((output_rows // 2, 32), "bfloat16", annotations={"tt.storage_format": storage_format})
+            T.copy(A[x * 32 : (x + 1) * 32, 0:32], src)
+            if gather:
+                T.comm.all_gather(src=src, dst=dst, group=T.comm.CoreRange((0, 0), (2, 1)), axis=0)
+            else:
+                T.comm.all_reduce(src=src, dst=dst, group=T.comm.CoreRange((0, 0), (2, 1)), op="sum")
+            T.copy(dst, C[x * (output_rows // 2) : (x + 1) * (output_rows // 2), 0:32])
+
+    return main
+
+
+@pytest.mark.parametrize("storage_format", ["bfp_bf8", "bfp_bf4"])
+@pytest.mark.parametrize("gather", [False, True])
+def test_collective_temporary_preserves_physical_storage(storage_format, gather):
+    target = tvm.target.Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
+    mod = TenstorrentPassPipelineBody(tvm.IRModule({"main": collective_program(storage_format, gather)}), target)
+    expanded = D.expand_current_device_tables(mod)
+    assert {str(d.storage_format) for d in expanded.attrs["tt.dfb_table"]} == {storage_format}
+    transform.VerifyTenstorrentDeviceIR()(mod)
+
+
 @pytest.mark.parametrize("formats", [("", ""), ("bfp_bf8", "bfp_bf8"), ("bfp_bf4", "bfp_bf4"), ("bfp_bf8", "bfp_bf4")])
 @pytest.mark.parametrize("opaque", [False, True])
 def test_frontend_storage_metadata(formats, opaque):

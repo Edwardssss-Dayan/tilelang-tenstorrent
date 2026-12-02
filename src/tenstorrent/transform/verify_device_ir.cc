@@ -1412,6 +1412,10 @@ void VerifyGeneralCompute(const Call &call, const DFBTable &dfbs,
     Check(expression_value.has_value(), "scalar dfb_compute has no expression");
     auto expression = expression_value.value().as<PrimExpr>();
     Check(expression.has_value(), "scalar dfb_compute has invalid expression");
+    Check((kind == "fill" && !IsIntegerDType(output->element_dtype)) ||
+              !HasUnsupportedIntegerMaterialization(expression.value()),
+          "integer literal materialization and casts involving integer tiles "
+          "are unsupported");
     Check(expression.value().dtype() == output->element_dtype,
           "dfb_compute expression dtype disagrees with output");
     std::unordered_set<int64_t> used_ids;
@@ -4259,6 +4263,56 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
            transport->contract == "collective") &&
               dfb_table.count(transport->payload_dfb_id),
           "transport descriptor has an invalid contract or payload DFB");
+    Check(!transport->payload_source_name.empty(),
+          "transport payload_source_name must not be empty");
+    Check(transport->group_begin.size() == 2 &&
+              transport->group_end.size() == 2,
+          "transport group must have two axes");
+    CoreCoordinateSubstituter bind_transport_core(transport->src_coord->x,
+                                                  transport->src_coord->y);
+    arith::Analyzer transport_analyzer;
+    for (size_t axis = 0; axis < 2; ++axis) {
+      PrimExpr begin = transport_analyzer.Simplify(
+          bind_transport_core.VisitExpr(transport->group_begin[axis]));
+      PrimExpr end = transport_analyzer.Simplify(
+          bind_transport_core.VisitExpr(transport->group_end[axis]));
+      Check(
+          transport_analyzer.CanProve(begin >= 0) &&
+              transport_analyzer.CanProve(begin < end) &&
+              transport_analyzer.CanProve(
+                  end <= Integer(axis == 0 ? launch_grid->x : launch_grid->y)),
+          "transport group is outside the launch grid");
+    }
+    if (transport->kind == "transfer") {
+      const auto *parameter = transport->parameter.as<StringImmNode>();
+      Check(parameter && parameter->value == transport->contract,
+            "transport transfer parameter must match its contract");
+      Check(transport->algorithm == (transport->contract == "collective"
+                                         ? "direct_multicast"
+                                         : "direct_p2p"),
+            "transport transfer algorithm disagrees with its contract");
+    } else if (transport->kind == "all_gather") {
+      const auto *axis = transport->parameter.as<IntImmNode>();
+      Check(transport->algorithm == "direct_all_to_all" && axis &&
+                axis->value >= 0 &&
+                axis->value < static_cast<int64_t>(
+                                  dfb_table.at(transport->payload_dfb_id)
+                                      ->block_shape_in_tiles.size()),
+            "transport all_gather has an invalid contract, algorithm or axis");
+    } else if (transport->kind == "all_reduce") {
+      const auto *reduction = transport->parameter.as<StringImmNode>();
+      Check(transport->algorithm == "root0_left_fold_broadcast" && reduction &&
+                reduction->value == "sum",
+            "transport all_reduce has an invalid contract, algorithm or "
+            "reduction");
+    } else {
+      Check(false, "transport has an unknown communication kind");
+    }
+    for (const PrimExpr &extent : transport->occurrence_extents) {
+      const auto *constant = extent.as<IntImmNode>();
+      Check(constant && constant->value > 0,
+            "transport occurrence extents must be positive static integers");
+    }
     Check(transport_records
               .emplace(std::make_pair(transport->pipe_net_id,
                                       transport->record_index),
@@ -4316,6 +4370,9 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
   using RecordEndpointKey = std::tuple<int64_t, int64_t, int64_t, int64_t>;
   std::map<RecordKey, int64_t> record_send_counts;
   std::map<RecordEndpointKey, int64_t> record_receive_counts;
+  using CollectiveLocalKey = std::tuple<int64_t, int64_t, int64_t, bool>;
+  std::map<CollectiveLocalKey, int64_t> collective_local_counts;
+  std::map<CollectiveLocalKey, std::map<int64_t, int64_t>> collective_local_epochs;
   bool raw_resource_operand = false;
   const DeviceResourceAliases *current_resource_aliases = nullptr;
   std::function<void(const Stmt &, std::vector<Call> *, std::vector<int64_t> *,
@@ -5243,8 +5300,12 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
                 call->annotations.Get("tt.communication_occurrence");
             auto kind = call->annotations.Get("tt.communication_local_kind");
             Check(site.has_value() && occurrence.has_value() &&
+                      site.value().as<IntImmNode>() &&
+                      occurrence.value().as<IntImmNode>() &&
                       kind.has_value() && kind.value().as<StringImm>(),
                   "local communication operation has no semantic identity");
+            Check(Downcast<Integer>(occurrence.value())->value >= 0,
+                  "local communication operation has a negative occurrence");
             int64_t communication_site = Downcast<Integer>(site.value())->value;
             Check(communication_site >= 0,
                   "local communication operation has a negative site");
@@ -5252,6 +5313,24 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
             Check((local_reduce && kind_name == "local_reduce") ||
                       (!local_reduce && kind_name == "local_copy"),
                   "local communication operation has the wrong semantic kind");
+            auto network = call->annotations.Get("tt.communication_pipe_net");
+            if (network.has_value()) {
+              const auto *net = network.value().as<IntImmNode>();
+              Check(net && net->value >= 0,
+                    "local communication has an invalid PipeNet identity");
+              auto &count =
+                  collective_local_counts[{net->value, x, y, local_reduce}];
+              Check(count <= std::numeric_limits<int64_t>::max() -
+                                 dynamic_multiplier,
+                    "local communication multiplicity overflows");
+              count += dynamic_multiplier;
+              int64_t epoch = Downcast<Integer>(occurrence.value())->value;
+              Check(epoch <= std::numeric_limits<int64_t>::max() - dynamic_multiplier,
+                    "local communication occurrence range overflows");
+              auto &epochs = collective_local_epochs[{net->value, x, y, local_reduce}];
+              ++epochs[epoch];
+              --epochs[epoch + dynamic_multiplier];
+            }
           };
           for (size_t call_index = 0; call_index < calls.size(); ++call_index) {
             const Call &call = calls[call_index];
@@ -5580,6 +5659,108 @@ IRModule VerifyCurrentDeviceModule(IRModule mod) {
     for (const auto &[id, accumulator] : current_accumulators)
       Check(accumulator_state[id] == 2,
             "accumulator lifetime is missing final materialization");
+  for (const auto &[key, transport] : transport_records) {
+    Check(record_send_counts[key] > 0, "transport record has no sender");
+    for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
+      for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y; ++y)
+        Check(record_receive_counts[{key.first, key.second, x, y}] ==
+                  record_send_counts[key],
+              "transport send/receive multiplicity mismatch");
+  }
+  using CollectiveGroupKey =
+      std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+  using CollectiveEdge = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+  std::map<CollectiveGroupKey, std::map<CollectiveEdge, int64_t>>
+      collective_edges;
+  std::map<CollectiveGroupKey, PipeDescriptor> collective_prototypes;
+  for (const auto &[key, transport] : transport_records) {
+    if (transport->kind != "all_gather" && transport->kind != "all_reduce")
+      continue;
+    CoreCoordinateSubstituter bind(transport->src_coord->x,
+                                   transport->src_coord->y);
+    arith::Analyzer analyzer;
+    auto coordinate = [&](const PrimExpr &value) {
+      return RequireStaticInteger(analyzer.Simplify(bind.VisitExpr(value)),
+                                  "collective group coordinate");
+    };
+    CollectiveGroupKey group{key.first, coordinate(transport->group_begin[0]),
+                             coordinate(transport->group_begin[1]),
+                             coordinate(transport->group_end[0]),
+                             coordinate(transport->group_end[1])};
+    auto [prototype, inserted] =
+        collective_prototypes.emplace(group, transport);
+    Check(inserted ||
+              (prototype->second->kind == transport->kind &&
+               ffi::StructuralEqual()(prototype->second->parameter,
+                                      transport->parameter) &&
+               ffi::StructuralEqual()(prototype->second->occurrence_extents,
+                                      transport->occurrence_extents)),
+          "collective records disagree on their folded contract");
+    for (int64_t x = transport->dst_begin->x; x < transport->dst_end->x; ++x)
+      for (int64_t y = transport->dst_begin->y; y < transport->dst_end->y;
+           ++y) {
+        auto &count = collective_edges[group][{transport->src_coord->x,
+                                               transport->src_coord->y, x, y}];
+        Check(count <=
+                  std::numeric_limits<int64_t>::max() - record_send_counts[key],
+              "collective edge multiplicity overflows");
+        count += record_send_counts[key];
+      }
+  }
+  for (const auto &[group, prototype] : collective_prototypes) {
+    auto [pipe, bx, by, ex, ey] = group;
+    int64_t occurrences = 1;
+    for (const PrimExpr &extent : prototype->occurrence_extents) {
+      int64_t size =
+          RequireStaticInteger(extent, "collective occurrence extent");
+      Check(occurrences <= std::numeric_limits<int64_t>::max() / size,
+            "collective occurrence multiplicity overflows");
+      occurrences *= size;
+    }
+    std::map<CollectiveEdge, int64_t> expected;
+    for (int64_t sx = bx; sx < ex; ++sx)
+      for (int64_t sy = by; sy < ey; ++sy)
+        for (int64_t dx = bx; dx < ex; ++dx)
+          for (int64_t dy = by; dy < ey; ++dy) {
+            if (sx == dx && sy == dy)
+              continue;
+            if (prototype->kind == "all_gather" || (sx == bx && sy == by) ||
+                (dx == bx && dy == by))
+              expected[{sx, sy, dx, dy}] = occurrences;
+          }
+    Check(collective_edges.at(group) == expected,
+          "collective endpoint coverage or occurrence multiplicity mismatch");
+    int64_t group_size = (ex - bx) * (ey - by);
+    Check(occurrences <= std::numeric_limits<int64_t>::max() / group_size,
+          "collective local multiplicity overflows");
+    for (int64_t x = bx; x < ex; ++x)
+      for (int64_t y = by; y < ey; ++y) {
+        bool root = x == bx && y == by;
+        int64_t copies = prototype->kind == "all_gather"
+                             ? group_size * occurrences
+                             : (root ? occurrences : 0);
+        int64_t reductions = prototype->kind == "all_reduce" && root
+                                 ? (group_size - 1) * occurrences
+                                 : 0;
+        Check(collective_local_counts[{pipe, x, y, false}] == copies &&
+                  collective_local_counts[{pipe, x, y, true}] == reductions,
+              "collective local copy/reduce multiplicity mismatch");
+        for (bool reduce : {false, true}) {
+          int64_t per_epoch = (reduce ? reductions : copies) / occurrences;
+          int64_t active = 0, previous = 0;
+          for (const auto &[epoch, delta] :
+               collective_local_epochs[{pipe, x, y, reduce}]) {
+            Check(epoch <= occurrences &&
+                      (epoch == previous || active == per_epoch),
+                  "collective local occurrence coverage mismatch");
+            active += delta;
+            previous = epoch;
+          }
+          Check(active == 0 && (previous == occurrences || per_epoch == 0),
+                "collective local occurrence coverage mismatch");
+        }
+      }
+  }
   Check(
       !raw_resource_operand,
       "current Device body contains a raw resource ID instead of a kinded ref");

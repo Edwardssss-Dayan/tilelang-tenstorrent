@@ -157,6 +157,37 @@ def test_real_current_add_emits_in_memory_ttl_and_compiles():
     assert "ttl.add" not in str(artifact)
 
 
+@pytest.mark.parametrize("storage_format", ["bfp_bf8", "bfp_bf4"])
+@pytest.mark.parametrize("route", ["tensor_transfer", "computed_transfer"])
+def test_real_bfp_communication_compiles(storage_format, route):
+    _real_bindings()
+    from ttl.passmanager import PassManager
+    from testing.python.tenstorrent.frontend.test_tilelang_tenstorrent_storage_format import communication_program
+
+    program = communication_program(storage_format, route == "computed_transfer")
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    with artifact.context:
+        manager = PassManager.parse(
+            "builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context
+        )
+        manager.enable_verifier(True)
+        manager.run(artifact.operation)
+        artifact.operation.verify()
+
+
+@pytest.mark.parametrize("storage_format", ["", "bfp_bf8", "bfp_bf4"])
+@pytest.mark.parametrize("gather", [False, True])
+def test_collective_codegen_reports_unsupported_dynamic_resource_selection(storage_format, gather):
+    _real_bindings()
+    from testing.python.tenstorrent.frontend.test_tilelang_tenstorrent_storage_format import collective_program
+    from tilelang.tenstorrent.ttl_codegen.resources import ResourceResolutionError
+
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": collective_program(storage_format, gather)}), TARGET)
+    with pytest.raises(ResourceResolutionError, match="dynamic.*family-row selection"):
+        codegen.build_ttl_without_compile(device, TARGET)
+
+
 def test_real_current_loop_state_emits_scf_iter_args():
     _real_bindings()
     from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import (

@@ -662,6 +662,49 @@ def test_local_collective_leaves_one_pipenet():
     assert "tt.communication_step_families" not in mod.attrs
 
 
+@pytest.mark.parametrize("with_span", [False, True])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("kind", "all_reduce"),
+        ("algorithm", "root0_left_fold_broadcast"),
+        ("parameter", tirx.StringImm("sum")),
+        ("group_begin", [1, 0]),
+        ("group_end", [3, 1]),
+        ("occurrence_extents", [2]),
+        ("payload_source_name", "other_input"),
+    ],
+)
+def test_transport_parameterization_preserves_prototype_fields(with_span, field, value):
+    span = ir.Span(ir.SourceName("transport"), 1, 1, 1, 1) if with_span else None
+    fields = dict(
+        pipe_net_id=0,
+        record_index=0,
+        src_coord=D.CoreCoord(0, 0),
+        dst_begin=D.CoreCoord(1, 0),
+        dst_end=D.CoreCoord(2, 1),
+        contract="collective",
+        kind="all_gather",
+        algorithm="direct_all_to_all",
+        parameter=tirx.IntImm("int32", 0),
+        group_begin=[0, 0],
+        group_end=[2, 1],
+        occurrence_extents=[1],
+        payload_source_name="input",
+        payload_dfb_id=0,
+        source_span=span,
+    )
+    first = D.PipeDescriptor(**fields)
+    fields.update({field: value, "record_index": 1})
+    second = D.PipeDescriptor(**fields)
+    # Interleave families so expansion must retain global, not family-local, positions.
+    original = [first, second, first]
+    mod = expanded(lower(point_transfer)).with_attr("tt.transport_table", original)
+    parameterize = tvm.get_global_func("tl.tenstorrent.ParameterizeCurrentDeviceTables")
+    restored = expanded(parameterize(mod))
+    ir.assert_structural_equal(restored.attrs["tt.transport_table"], tvm.runtime.convert(original))
+
+
 def test_codegen_record_resolver_rejects_sparse_record_indices():
     mod = lower(point_transfer)
     families = list(mod.attrs["tt.transport_families"])
@@ -672,6 +715,110 @@ def test_codegen_record_resolver_rejects_sparse_record_indices():
     malformed = mod.with_attr("tt.transport_families", families)
     with pytest.raises(RecordResolutionError, match="record indices are not dense"):
         resolve_transport_records(malformed)
+
+
+def test_transport_parameterization_merges_equivalent_reconstructed_prototypes():
+    mod = expanded(lower(point_transfer))
+    prototype = mod.attrs["tt.transport_table"][0]
+    fields = {
+        name: getattr(prototype, name)
+        for name in inspect.signature(D.PipeDescriptor.__init__).parameters
+        if name != "self"
+    }
+    fields.update(
+        record_index=1,
+        group_begin=list(prototype.group_begin),
+        group_end=list(prototype.group_end),
+        occurrence_extents=list(prototype.occurrence_extents),
+    )
+    other = D.PipeDescriptor(**fields)
+    assert not prototype.group_begin.same_as(other.group_begin)
+    records = tvm.runtime.convert([prototype, other])
+    parameterize = tvm.get_global_func("tl.tenstorrent.ParameterizeCurrentDeviceTables")
+    compact = parameterize(mod.with_attr("tt.transport_table", records))
+    assert len(compact.attrs["tt.transport_families"]) == 1
+    ir.assert_structural_equal(expanded(compact).attrs["tt.transport_table"], records)
+
+
+@pytest.mark.parametrize("program", [all_gather, all_reduce])
+def test_collective_rejects_out_of_range_local_occurrence(program):
+    mod = lower(program)
+
+    def corrupt(node):
+        if not isinstance(node, tirx.Call) or "tt.communication_occurrence" not in node.annotations:
+            return None
+        annotations = dict(node.annotations)
+        annotations["tt.communication_occurrence"] = tirx.IntImm("int32", 999)
+        return tirx.Call(node.dtype, node.op, node.args, annotations, node.span)
+
+    malformed = tvm.IRModule(dict(mod.functions), attrs=mod.attrs)
+    for global_var, function in mod.functions.items():
+        body = tirx.stmt_functor.ir_transform(function.body, None, corrupt, ["tirx.Call"])
+        malformed.update_func(global_var, function.with_body(body))
+    with pytest.raises(ValueError, match="local occurrence coverage"):
+        transform.VerifyTenstorrentDeviceIR()(malformed)
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("kind", "bogus", "unknown communication kind"),
+        ("algorithm", "bogus", "algorithm"),
+        ("parameter", tirx.StringImm("bogus"), "parameter"),
+        ("group_begin", [99, 99], "outside the launch grid"),
+        ("group_end", [100, 100], "outside the launch grid"),
+        ("occurrence_extents", [0], "positive static"),
+        ("payload_source_name", "", "must not be empty"),
+    ],
+)
+def test_folded_transport_rejects_invalid_contract(field, value, reason):
+    mod = lower(point_transfer)
+    families = list(mod.attrs["tt.transport_families"])
+    family = families[0]
+    fields = {
+        name: getattr(family.prototype, name)
+        for name in inspect.signature(D.PipeDescriptor.__init__).parameters
+        if name != "self"
+    }
+    fields[field] = value
+    families[0] = D.DeviceIRDescriptorFamily(D.PipeDescriptor(**fields), family.positions, family.fields, family.source_parts)
+    with pytest.raises(ValueError, match=reason):
+        transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.transport_families", families))
+
+
+@pytest.mark.parametrize("program", [all_gather, all_reduce])
+def test_collective_occurrence_contract_matches_dynamic_body(program):
+    mod = lower(program)
+    families = []
+    for family in mod.attrs["tt.transport_families"]:
+        fields = {
+            name: getattr(family.prototype, name)
+            for name in inspect.signature(D.PipeDescriptor.__init__).parameters
+            if name != "self"
+        }
+        fields["occurrence_extents"] = [2]
+        families.append(D.DeviceIRDescriptorFamily(D.PipeDescriptor(**fields), family.positions, family.fields, family.source_parts))
+    with pytest.raises(ValueError, match="coverage or occurrence multiplicity"):
+        transform.VerifyTenstorrentDeviceIR()(mod.with_attr("tt.transport_families", families))
+
+
+@pytest.mark.parametrize("program", [all_gather, all_reduce])
+def test_collective_local_operations_require_matching_network(program):
+    mod = lower(program)
+
+    def detach_local(node):
+        if not isinstance(node, tirx.Call) or "tt.communication_pipe_net" not in node.annotations:
+            return None
+        annotations = dict(node.annotations)
+        del annotations["tt.communication_pipe_net"]
+        return tirx.Call(node.dtype, node.op, node.args, annotations, node.span)
+
+    malformed = tvm.IRModule(dict(mod.functions), attrs=mod.attrs)
+    for global_var, function in mod.functions.items():
+        body = tirx.stmt_functor.ir_transform(function.body, None, detach_local, ["tirx.Call"])
+        malformed.update_func(global_var, function.with_body(body))
+    with pytest.raises(ValueError, match="local copy/reduce multiplicity"):
+        transform.VerifyTenstorrentDeviceIR()(malformed)
 
 
 def test_codegen_record_resolver_accepts_collective_loopback_only():
@@ -851,10 +998,14 @@ def test_summa_uses_parameterized_core_occurrence_and_resource_families():
         )
     )
     assert [tuple(len(mod.attrs[key]) for key in family_keys) for mod in modules] == [
-        (1, 1),
-        (1, 1),
-        (1, 1),
+        (1, 2),
+        (1, 2),
+        (1, 2),
     ]
+    assert all(
+        {str(family.prototype.payload_source_name) for family in mod.attrs["tt.transport_families"]} == {"a_panel", "b_panel"}
+        for mod in modules
+    )
 
     counts = []
     for mod, extent in zip(modules, stages):

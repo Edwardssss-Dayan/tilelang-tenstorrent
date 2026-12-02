@@ -116,6 +116,10 @@ void ValidateElementwiseExpression(const Buffer &output,
   });
   Require(!(has_integer && has_float),
           UnsupportedMixedIntegerFloatMessage(owner));
+  Require(!HasUnsupportedIntegerMaterialization(value),
+          "integer literal materialization and casts involving integer tiles "
+          "are unsupported in '" +
+              owner + "'");
   Require(!has_integer_operator, UnsupportedIntegerOperatorMessage(owner));
   ValidateDType(output->dtype);
 }

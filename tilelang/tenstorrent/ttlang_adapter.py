@@ -156,6 +156,11 @@ def compile_ttl_module(
 ):
     if not isinstance(artifact, TenstorrentTTLModuleNode):
         raise TypeError(f"TT-Lang adapter requires TenstorrentTTLModuleNode, got {type(artifact).__name__}")
+    if any(policy == "required" for _, _, policy in artifact.metadata.precision_policy):
+        raise NotImplementedError(
+            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
+            "resolved-schedule query; the current boolean is only a preference"
+        )
     load_bindings()
     ttl_api = importlib.import_module("ttl.ttl_api")
     missing = [name for name in _REQUIRED_TTL_API if not hasattr(ttl_api, name)]

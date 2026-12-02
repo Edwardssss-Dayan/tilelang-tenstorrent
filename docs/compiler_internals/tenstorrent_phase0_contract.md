@@ -29,22 +29,43 @@ The descriptor fields are:
 ```text
 Tensor:
   global_arg_index, shape, dtype, strides, tile_shape, tile_grid_shape,
-  memory_space, memory_layout, shard_spec, effect, alias_group, source_span
+  memory_space, memory_layout, shard_spec, effect, alias_group, source_span,
+  storage_format
 
 DFB:
   dfb_id, source_buffer_identity, element_dtype, tile_shape,
   block_shape_in_tiles, block_count, tensor_backing, producer_slot,
   producer_domain, consumer_slot, consumer_domain,
-  transaction_count_or_loop_relation, source_span
+  transaction_count_or_loop_relation, source_span, storage_format
 
 Pipe:
-  pipe_net_id, communication_id, record_index, src_coord, dst_begin, dst_end, contract,
-  payload_dfb_id, source_span
+  pipe_net_id, record_index, src_coord, dst_begin, dst_end, contract,
+  kind, algorithm, parameter, group_begin, group_end, occurrence_extents,
+  payload_source_name, payload_dfb_id, source_span
 
 PrimFunc attributes:
   global_symbol, calling_conv, target, tt.kernel_slot, tt.kernel_thread,
   tt.noc_index, tt.logical_kernel, tt.tensor_arg_indices, tt.core_domain
 ```
+
+The Pipe fields above describe the current folded transport descriptor. Current
+Device IR uses `tt.ir_stage="device"` and parameterized descriptor families;
+`communication_id` belongs to legacy versioned communication metadata, not this
+descriptor. Compaction may columnize record IDs, endpoints and payload DFB IDs,
+but must preserve all remaining prototype fields when expanding a family.
+
+Local operations belonging to a collective with transport records carry
+`tt.communication_pipe_net`, linking their copy/reduce multiplicities to the
+folded PipeNet contract. The original `tt.communication_site` remains a frontend
+site identity, not a dense PipeNet ID. Singleton collectives have no transport
+records and retain their local site identity.
+
+Pinned TT-Lang codegen rejects `matmul_full_fp32=required` until a hard-require
+API and resolved-schedule query can prove the full-K accumulation contract.
+It does not map this requirement to the compiler's boolean preference.
+Dynamic DFB family-row selection remains unsupported by the TTL emitter;
+collectives using that representation can pass Device verification but fail
+codegen explicitly, for both ordinary BF16 and BFP storage.
 
 Every operation will eventually contain exactly three slot functions in this
 order:

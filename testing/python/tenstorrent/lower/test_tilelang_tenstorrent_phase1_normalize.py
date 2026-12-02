@@ -194,20 +194,19 @@ def test_layout_rejects_unsupported_dtype():
         _apply("InferTenstorrentTensorLayout", mod)
 
 
-def test_layout_accepts_integer_storage_dtypes():
-    for dtype in ("int32", "uint32", "uint16"):
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "uint16"])
+def test_layout_accepts_integer_storage_dtypes(dtype):
+    @T.prim_func
+    def int_tensor(A: T.Tensor((32, 32), dtype), C: T.Tensor((32, 32), dtype)):
+        with T.Kernel(1, 1, threads=1):
+            tmp = T.alloc_shared((32, 32), dtype, annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2})
+            T.copy(A, tmp)
+            T.copy(tmp, C)
 
-        @T.prim_func
-        def int_tensor(A: T.Tensor((32, 32), dtype), C: T.Tensor((32, 32), dtype)):
-            with T.Kernel(1, 1, threads=1):
-                tmp = T.alloc_shared((32, 32), dtype, annotations={"tt.tile_shape": (32, 32), "tt.dfb_block_count": 2})
-                T.copy(A, tmp)
-                T.copy(tmp, C)
-
-        mod = tvm.IRModule({"int_tensor": int_tensor})
-        mod = tirx.transform.BindTarget(TARGET)(mod)
-        mod = _apply("NormalizeTenstorrentLaunch", mod)
-        mod = _apply("NormalizeTenstorrentBufferMetadata", mod)
-        mod = _apply("InferTenstorrentTensorLayout", mod)
-        layouts = mod["int_tensor"].attrs["tt.buffer_metadata_table"]
-        assert {str(entry.buffer.dtype) for entry in layouts} == {dtype}
+    mod = tvm.IRModule({"int_tensor": int_tensor})
+    mod = tirx.transform.BindTarget(TARGET)(mod)
+    mod = _apply("NormalizeTenstorrentLaunch", mod)
+    mod = _apply("NormalizeTenstorrentBufferMetadata", mod)
+    mod = _apply("InferTenstorrentTensorLayout", mod)
+    layouts = mod["int_tensor"].attrs["tt.buffer_metadata_table"]
+    assert {str(entry.buffer.dtype) for entry in layouts} == {dtype}

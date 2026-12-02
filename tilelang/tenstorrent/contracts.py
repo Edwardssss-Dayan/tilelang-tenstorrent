@@ -94,6 +94,7 @@ TENSOR_DESCRIPTOR_FIELDS = (
     "effect",
     "alias_group",
     "source_span",
+    "storage_format",
 )
 
 DFB_DESCRIPTOR_FIELDS = (
@@ -110,6 +111,7 @@ DFB_DESCRIPTOR_FIELDS = (
     "consumer_domain",
     "transaction_count_or_loop_relation",
     "source_span",
+    "storage_format",
 )
 
 PIPE_DESCRIPTOR_FIELDS = (

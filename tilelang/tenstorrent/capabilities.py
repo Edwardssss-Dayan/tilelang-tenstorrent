@@ -155,6 +155,8 @@ def lower_capability(
             )
         if is_integer_dtype(input_dtype) != is_integer_dtype(output_dtype):
             return reject("Device Lower integer tiles cannot mix with floating-point dtypes")
+        if input_dtype != output_dtype:
+            return reject("Device Lower integer copy and elementwise require identical input and output dtypes")
     if rank < 1 or tuple(tile_shape) != (32, 32):
         return reject("Device Lower requires positive rank and 32x32 tiles")
     if operation == "elementwise" and rank != 2:

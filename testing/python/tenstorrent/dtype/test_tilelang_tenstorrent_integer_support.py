@@ -49,6 +49,8 @@ def binary_program(dtype, op):
                     c[i, j] = a[i, j] - b[i, j]
                 elif op == "mul":
                     c[i, j] = a[i, j] * b[i, j]
+                elif op == "literal":
+                    c[i, j] = a[i, j] + T.cast(1, dtype)
                 elif op == "max":
                     c[i, j] = T.max(a[i, j], b[i, j])
                 elif op == "exp":
@@ -201,3 +203,25 @@ def test_ttl_expression_check_rejects_integer_div():
     rhs = tirx.Var("rhs", "int32")
     with pytest.raises(NotImplementedError, match="integer tiles only support elementwise add, sub, mul"):
         check_expression(tirx.Div(lhs, rhs))
+
+
+@pytest.mark.parametrize("dtype", INTEGER_DTYPES)
+def test_integer_literal_is_rejected_during_lower(dtype):
+    with pytest.raises(NotImplementedError, match="integer literal materialization"):
+        lower_tenstorrent_ir(tvm.IRModule({"main": binary_program(dtype, "literal")}), TARGET)
+
+
+@pytest.mark.parametrize("dtype", INTEGER_DTYPES)
+def test_ttl_expression_rejects_integer_materialization(dtype):
+    value = tirx.Var("value", dtype)
+    with pytest.raises(NotImplementedError, match="integer literal materialization"):
+        check_expression(tirx.Add(value, tirx.IntImm(dtype, 1)))
+    with pytest.raises(NotImplementedError, match="casts involving integer"):
+        check_expression(tirx.Cast("float32", value))
+    with pytest.raises(NotImplementedError, match="casts involving integer"):
+        check_expression(tirx.Cast(dtype, tirx.Var("float_value", "float32")))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_ttl_expression_accepts_integer_constant_cast_to_float(dtype):
+    check_expression(tirx.Cast(dtype, tirx.IntImm("int32", 1)))

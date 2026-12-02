@@ -158,6 +158,7 @@ def test_frozen_device_ir_schema_and_slot_contract():
         "effect",
         "alias_group",
         "source_span",
+        "storage_format",
     )
     assert contracts.DFB_DESCRIPTOR_FIELDS == (
         "dfb_id",
@@ -173,6 +174,7 @@ def test_frozen_device_ir_schema_and_slot_contract():
         "consumer_domain",
         "transaction_count_or_loop_relation",
         "source_span",
+        "storage_format",
     )
     assert contracts.PIPE_DESCRIPTOR_FIELDS == (
         "pipe_net_id",

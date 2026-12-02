@@ -265,6 +265,19 @@ def test_unsupported_contracts_have_actionable_reasons(operation, query, reason)
     assert reason in capability.reason
 
 
+@pytest.mark.parametrize("operation", ["copy", "elementwise"])
+@pytest.mark.parametrize("input_dtype", ["int32", "uint32", "uint16"])
+@pytest.mark.parametrize("output_dtype", ["int32", "uint32", "uint16"])
+def test_integer_capability_requires_identical_dtypes(operation, input_dtype, output_dtype):
+    capability = lower_capability(operation, arch="wormhole_b0", input_dtype=input_dtype, output_dtype=output_dtype)
+    if input_dtype == output_dtype:
+        assert capability.device_lower, capability.reason
+    else:
+        assert capability.status == CapabilityStatus.UNSUPPORTED
+        assert not capability.device_lower
+        assert "identical input and output dtypes" in capability.reason
+
+
 def test_capability_results_are_read_only_and_arch_specific():
     capability = lower_capability("elementwise", arch="blackhole")
     with pytest.raises(FrozenInstanceError):

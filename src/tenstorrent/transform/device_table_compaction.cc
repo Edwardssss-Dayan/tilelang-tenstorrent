@@ -16,6 +16,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_hash.h>
+#include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -513,17 +514,42 @@ CompactCurrentValues(const ffi::Array<ComputeValueDescriptor> &descriptors,
   return result;
 }
 
+struct TransportPrototypeHash {
+  size_t operator()(const PipeDescriptor &descriptor) const {
+    return ffi::StructuralHash()(ffi::Array<ffi::Any>{
+        descriptor->contract, descriptor->kind, descriptor->algorithm,
+        descriptor->parameter, descriptor->group_begin, descriptor->group_end,
+        descriptor->occurrence_extents, descriptor->payload_source_name});
+  }
+};
+
+struct TransportPrototypeEqual {
+  bool operator()(const PipeDescriptor &left,
+                  const PipeDescriptor &right) const {
+    // Structural equality retains free Var identity; spans retain provenance.
+    ffi::StructuralEqual equal;
+    return left->contract == right->contract && left->kind == right->kind &&
+           left->algorithm == right->algorithm &&
+           equal(left->parameter, right->parameter) &&
+           equal(left->group_begin, right->group_begin) &&
+           equal(left->group_end, right->group_end) &&
+           equal(left->occurrence_extents, right->occurrence_extents) &&
+           left->payload_source_name == right->payload_source_name &&
+           left->source_span.same_as(right->source_span);
+  }
+};
+
 ffi::Array<DeviceIRDescriptorFamily>
 CompactCurrentTransports(const ffi::Array<PipeDescriptor> &descriptors,
                          ColumnInterner &columns) {
   std::vector<FamilyBuilder> builders;
-  std::unordered_map<std::string, size_t> groups;
+  std::unordered_map<PipeDescriptor, size_t, TransportPrototypeHash,
+                     TransportPrototypeEqual>
+      groups;
   for (size_t position = 0; position < descriptors.size(); ++position) {
     const PipeDescriptor &descriptor = descriptors[position];
     Check(descriptor.defined(), "undefined current transport descriptor");
-    std::string key = std::string(descriptor->contract) + "|" +
-                      SpanKey(descriptor->source_span);
-    auto [found, inserted] = groups.emplace(key, builders.size());
+    auto [found, inserted] = groups.emplace(descriptor, builders.size());
     if (inserted) {
       FamilyBuilder builder;
       builder.prototype = descriptor;

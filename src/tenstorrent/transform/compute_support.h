@@ -8,8 +8,59 @@
 #include <string>
 #include <tvm/ir/op.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/expr_functor.h>
 
 namespace tvm::tl::tenstorrent {
+
+// Walk value operands only: load indices and broadcast axes are metadata.
+inline bool HasUnsupportedIntegerMaterialization(const PrimExpr &expression) {
+  class Visitor : public tirx::ExprVisitor {
+  public:
+    bool unsupported = false;
+    DataType materialization_dtype;
+
+    void VisitExpr(const PrimExpr &expr) final {
+      if (expr.as<IntImmNode>() || expr.as<FloatImmNode>()) {
+        unsupported |=
+            materialization_dtype.is_int() || materialization_dtype.is_uint();
+        return;
+      }
+      DataType previous = materialization_dtype;
+      materialization_dtype = expr.dtype();
+      tirx::ExprVisitor::VisitExpr(expr);
+      materialization_dtype = previous;
+    }
+    void VisitExpr_(const tirx::BufferLoadNode *) final {}
+    void VisitExpr_(const tirx::CastNode *op) final {
+      if (op->dtype.is_float() || op->dtype.is_bfloat16()) {
+        if (op->value.as<IntImmNode>() || op->value.as<tirx::VarNode>())
+          return;
+      }
+      unsupported |= op->dtype.is_int() || op->dtype.is_uint() ||
+                     op->value.dtype().is_int() || op->value.dtype().is_uint();
+      VisitExpr(op->value);
+    }
+    void VisitExpr_(const tirx::CallNode *op) final {
+      const auto *operation = op->op.as<OpNode>();
+      if (operation) {
+        const std::string &name = operation->name;
+        if (name == "tl.tt.dfb_operand" || name == "tl.tt.dfb_load" ||
+            name == "tl.tt.compute_value_operand" ||
+            name == "tl.tt.compute_value_load")
+          return;
+        if (name.find("compute_broadcast") != std::string::npos) {
+          if (!op->args.empty())
+            VisitExpr(op->args[0]);
+          return;
+        }
+      }
+      tirx::ExprVisitor::VisitExpr_(op);
+    }
+  } visitor;
+  visitor.materialization_dtype = expression.dtype();
+  visitor(expression);
+  return visitor.unsupported;
+}
 
 // Lower-stage scalar DAG support; TTL codegen has a separate capability gate.
 inline bool IsSupportedComputeNode(const PrimExpr &expr) {

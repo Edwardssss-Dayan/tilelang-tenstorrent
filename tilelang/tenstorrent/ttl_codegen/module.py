@@ -22,6 +22,12 @@ def _target_arch_attribute(bindings, context, architecture: str):
 def emit_ttl(device_mod) -> TenstorrentTTLModuleNode:
     """Emit and verify one initial TTL module from Lower-produced Device IR."""
 
+    metadata = build_module_metadata(device_mod)
+    if any(policy == "required" for _, _, policy in metadata.precision_policy):
+        raise NotImplementedError(
+            "matmul_full_fp32=required needs a TT-Lang hard-require API and "
+            "resolved-schedule query; the current boolean is only a preference"
+        )
     bindings = load_bindings()
     ir = bindings.ir
     context = ir.Context()
@@ -49,7 +55,7 @@ def emit_ttl(device_mod) -> TenstorrentTTLModuleNode:
     return TenstorrentTTLModuleNode(
         context,
         module,
-        build_module_metadata(device_mod),
+        metadata,
         bindings,
     )
 
