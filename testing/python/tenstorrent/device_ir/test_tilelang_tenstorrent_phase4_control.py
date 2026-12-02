@@ -11,11 +11,11 @@ from tilelang.tenstorrent import language as T
 from tilelang.tenstorrent.transform import VerifyTenstorrentDeviceIR
 from tvm import ir, tirx
 
+from testing.python.tenstorrent._support.device_ir import functions_by_slot
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase4_compute import shared, elementwise_program
 from testing.python.tenstorrent.device_ir.test_tilelang_tenstorrent_phase4_device import replace_compute_annotation
 from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_phase4_semantics import lower, run_device
 from testing.python.tenstorrent._support.reference import _calls, _core_statements, _with_core_statements
-from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_phase2_device_ir import _slots
 
 
 def core_loop(func):
@@ -60,7 +60,7 @@ def index_condition(A: T.Tensor((64, 64), "float32")):
 
 def test_independent_iteration_stays_structured_and_preserves_tensor_inout():
     mod = lower(repeated_inout)
-    slots = _slots(mod)
+    slots = functions_by_slot(mod)
     for slot in ("trisc", "ncrisc"):
         loop = core_loop(slots[slot])
         assert (int(loop.min), int(loop.extent)) == (2, 3)
@@ -82,7 +82,7 @@ def test_index_dependent_conditions_normalize_without_semantic_loss():
 @pytest.mark.parametrize("mutation", ["trip_count", "relation", "unwrapped", "step"])
 def test_structured_iteration_malformed_schedule_is_rejected(mutation):
     mod = lower(repeated_inout)
-    func = _slots(mod)["ncrisc"]
+    func = functions_by_slot(mod)["ncrisc"]
     loop = core_loop(func)
     if mutation == "relation":
         groups = list(mod.attrs["tt.dfb_storage_groups"])
@@ -112,7 +112,7 @@ def test_structured_iteration_malformed_schedule_is_rejected(mutation):
 
 def test_unsupported_device_expression_dtype_is_rejected():
     mod = lower(elementwise_program())
-    call = next(call for call in _calls(_slots(mod)["trisc"].body) if call.op.name == "tl.tt.dfb_compute")
+    call = next(call for call in _calls(functions_by_slot(mod)["trisc"].body) if call.op.name == "tl.tt.dfb_compute")
     expression = call.annotations["tt.expression"]
     expression = tirx.Cast("float32", tirx.Cast("float16", expression))
     replace_compute_annotation(mod, "tt.expression", expression)

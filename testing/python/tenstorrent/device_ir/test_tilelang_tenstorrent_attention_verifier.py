@@ -41,27 +41,6 @@ def test_attention_partial_row_materialization_fails_at_legalization(dtype, core
         attention_row_program(dtype, cores)
 
 
-@pytest.mark.parametrize("cores", [1, 2])
-@pytest.mark.skip(reason="requires an explicit row-padding materialization Device contract")
-def test_tensor_rank_mapping_rejects_non_singleton_axis(cores):
-    changed = False
-
-    def edit(call):
-        nonlocal changed
-        if changed or call.op.name != "tl.tt.tensor_to_dfb_nd":
-            return None
-        changed = True
-        annotations = dict(call.annotations)
-        extents = list(annotations["tt.extents"])
-        extents[0] = tirx.IntImm(extents[0].dtype, 2)
-        annotations["tt.extents"] = extents
-        return tirx.Call(call.dtype, call.op, call.args, annotations, call.span)
-
-    corrupted = rewrite_calls(attention_row_program(cores=cores), edit)
-    assert changed
-    check_rejected(corrupted, "leading singleton")
-
-
 def test_shared_only_tensor_rank_mapping_keeps_slice_checks():
     from testing.python.tenstorrent.semantics.test_tilelang_tenstorrent_attention_regions import tensor_slice_program
 
@@ -79,28 +58,6 @@ def test_shared_only_tensor_rank_mapping_keeps_slice_checks():
         return tirx.Call(call.dtype, call.op, call.args, annotations, call.span)
 
     check_rejected(rewrite_calls(mod, edit), "leading singleton")
-
-
-@pytest.mark.parametrize("corruption", ["shape", "accumulation"])
-@pytest.mark.skip(reason="requires an explicit row-padding materialization Device contract")
-def test_keepdim_reduction_contract_is_independently_verified(corruption):
-    changed = False
-
-    def edit(call):
-        nonlocal changed
-        if changed or call.op.name != "tl.tt.dfb_compute" or call.annotations["tt.compute_kind"].value != "reduce":
-            return None
-        changed = True
-        attrs = dict(call.annotations)
-        if corruption == "shape":
-            attrs["tt.logical_domain"] = [tirx.IntImm("int32", 32), tirx.IntImm("int32", 32)]
-        else:
-            attrs["tt.accum_dtype"] = tirx.StringImm("bfloat16")
-        return tirx.Call(call.dtype, call.op, call.args, attrs, call.span)
-
-    corrupted = rewrite_calls(attention_row_program("bfloat16"), edit)
-    assert changed
-    check_rejected(corrupted, "reduction output logical shape|unsupported accumulation dtype")
 
 
 def test_value_geometry_proof_ids_cannot_be_used_as_real_dfbs():

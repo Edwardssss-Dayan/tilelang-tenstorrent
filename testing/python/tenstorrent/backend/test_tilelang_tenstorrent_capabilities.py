@@ -29,7 +29,6 @@ from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_compositio
     transpose_fragment,
 )
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase5_pipeline import make_pipeline
-from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_summa_lower import make_summa
 
 
 def fragment_input_operation(operation):
@@ -195,15 +194,12 @@ def test_supported_queries_match_real_lower(operation, factory, query, arch):
 
 @pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
 @pytest.mark.parametrize("accumulation_dtype", ["bfloat16", "float32"])
-def test_legacy_pipenet_summa_is_not_an_active_lower_input(arch, accumulation_dtype):
+def test_legacy_pipenet_capability_is_not_codegen_validated(arch, accumulation_dtype):
     capability = gemm_capability("bfloat16", accumulation_dtype, "bfloat16", arch=arch, ir_version=6, multicore=True, update_count=2)
     assert capability.device_lower
     assert not capability.ttl_mapping
     assert not capability.compile_only_validated
     assert not capability.hardware_validated
-    target = tvm.target.Target({"kind": "tenstorrent", "arch": arch})
-    with pytest.raises(NotImplementedError, match="legacy Pipe"):
-        lower_tenstorrent_ir(tvm.IRModule({"main": make_summa(accum_dtype=accumulation_dtype)}), target)
 
 
 @pytest.mark.parametrize(

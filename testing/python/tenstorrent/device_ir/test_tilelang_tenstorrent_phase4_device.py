@@ -12,6 +12,12 @@ from tilelang.tenstorrent import execution_backend, transform
 from tilelang.tenstorrent import language as T
 from tvm import ir, tirx
 
+from testing.python.tenstorrent._support.device_ir import functions_by_slot
+from testing.python.tenstorrent._support.reference import (
+    _calls,
+    _core_statements,
+    _with_core_statements,
+)
 from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase4_compute import (
     cast_program,
     elementwise_program,
@@ -21,10 +27,6 @@ from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase4_compute i
     shared,
     transpose_program,
 )
-from testing.python.tenstorrent.legacy.test_tilelang_tenstorrent_phase2_device_ir import (
-    _slots,
-)
-from testing.python.tenstorrent._support.reference import _calls, _core_statements, _with_core_statements
 
 
 def lower(monkeypatch, program):
@@ -69,101 +71,6 @@ def reference_device(mod, inputs):
         else:
             ordered.append(np.zeros(tuple(map(int, descriptor.shape)), dtype="float32"))
     return {index: value for index, value in enumerate(run_device(mod, ordered))}
-
-    # Retained below as documentation of the legacy v2 marker interpreter.
-    tensors = {index: array.copy() for index, array in inputs.items()}
-    resources = {}
-    pending = {slot: calls(function) for slot, function in _slots(mod).items()}
-
-    def scalar(expression, values):
-        if isinstance(expression, (tirx.FloatImm, tirx.IntImm)):
-            return expression.value
-        if isinstance(expression, tirx.Cast):
-            return np.asarray(scalar(expression.value, values), dtype=np.float32)
-        if isinstance(expression, tirx.Call):
-            if expression.op.name == "tl.tt.dfb_load":
-                return values[int(expression.args[0])]
-            if expression.op.name == "tl.tt.compute_broadcast":
-                source = scalar(expression.args[0], values)
-                axes = {int(axis) for axis in expression.args[1:]}
-                return source[tuple(slice(0, 1) if axis in axes else slice(None) for axis in range(source.ndim))]
-            unary = {"tirx.sqrt": np.sqrt, "tirx.exp": np.exp, "tirx.log": np.log, "tirx.fabs": np.abs}
-            return unary[expression.op.name](scalar(expression.args[0], values))
-        binary = {
-            tirx.Add: np.add,
-            tirx.Sub: np.subtract,
-            tirx.Mul: np.multiply,
-            tirx.Div: np.divide,
-            tirx.Min: np.minimum,
-            tirx.Max: np.maximum,
-        }
-        return binary[type(expression)](scalar(expression.a, values), scalar(expression.b, values))
-
-    while any(pending.values()):
-        advanced = False
-        for queue in pending.values():
-            if not queue:
-                continue
-            call = queue[0]
-            name = call.op.name
-            args = [int(arg) for arg in call.args]
-            if name == "tl.tt.dfb_wait" and args[0] not in resources:
-                continue
-            if name == "tl.tt.dfb_compute" and any(index not in resources for index in args[1:]):
-                continue
-            queue.pop(0)
-            advanced = True
-            if name in ("tl.tt.dfb_wait", "tl.tt.dfb_reserve"):
-                continue
-            if name == "tl.tt.tensor_to_dfb_nd":
-                resources[args[1]] = tensors[args[0]].copy()
-            elif name == "tl.tt.dfb_to_tensor_nd":
-                tensors[args[1]] = resources[args[0]].copy()
-            else:
-                attrs = call.annotations
-                kind = str(attrs["tt.compute_kind"].value)
-                shape = tuple(int(dim) for dim in attrs["tt.logical_domain"])
-                incoming = [resources[index] for index in args[1:]]
-                if kind in ("elementwise", "fill", "typecast"):
-                    values = {}
-                    maps = attrs.get("tt.access_maps", [])
-                    for position, (index, value) in enumerate(zip(args[1:], incoming)):
-                        if position < len(maps):
-                            mapping = [int(axis) for axis in maps[position]]
-                            slices = tuple(0 if axis < 0 else slice(None) for axis in mapping)
-                            value = value[slices]
-                            kept = [axis for axis in mapping if axis >= 0]
-                            if kept:
-                                value = np.transpose(value, np.argsort(kept))
-                            expanded = [1] * len(shape)
-                            for axis in kept:
-                                expanded[axis] = shape[axis]
-                            value = value.reshape(expanded)
-                        values[index] = value
-                    result = np.broadcast_to(scalar(attrs["tt.expression"], values), shape).copy()
-                elif kind == "copy":
-                    result = incoming[0].copy()
-                elif kind == "transpose":
-                    result = incoming[0].swapaxes(-1, -2)
-                elif kind == "gemm":
-                    a, b = incoming[:2]
-                    if int(attrs["tt.transpose_a"]):
-                        a = a.swapaxes(-1, -2)
-                    if int(attrs["tt.transpose_b"]):
-                        b = b.swapaxes(-1, -2)
-                    result = a @ b
-                    if not int(attrs["tt.clear"]):
-                        result = result + incoming[-1]
-                else:
-                    op = {"sum": np.sum, "max": np.max, "min": np.min}[str(attrs["tt.reduce_kind"].value)]
-                    result = op(incoming[0], axis=int(attrs["tt.reduce_axis"]))
-                    if not int(attrs["tt.clear"]):
-                        result = (
-                            result + incoming[-1] if op == np.sum else (np.maximum if op == np.max else np.minimum)(result, incoming[-1])
-                        )
-                resources[args[0]] = result
-        assert advanced, "Device interpreter encountered a dependency cycle"
-    return tensors
 
 
 @pytest.mark.parametrize("broadcast", [False, True])
@@ -228,7 +135,7 @@ def test_resource_metadata_rejected(monkeypatch, change, match):
 
 def test_missing_wait_rejected(monkeypatch):
     mod = lower(monkeypatch, elementwise_program())
-    trisc = _slots(mod)["trisc"]
+    trisc = functions_by_slot(mod)["trisc"]
     statements = _core_statements(trisc)
     aliases = {}
     tirx.stmt_functor.post_order_visit(
@@ -255,7 +162,7 @@ def test_missing_wait_rejected(monkeypatch):
 
 def test_cross_slot_cycle_rejected(monkeypatch):
     mod = lower(monkeypatch, elementwise_program())
-    body = _slots(mod)["ncrisc"].body
+    body = functions_by_slot(mod)["ncrisc"].body
     aliases = {}
     calls = []
 
@@ -314,7 +221,7 @@ def ir_metadata(value):
 
 
 def replace_compute_annotation(mod, key, value, *, kind=None):
-    statements = _core_statements(_slots(mod)["trisc"])
+    statements = _core_statements(functions_by_slot(mod)["trisc"])
     for index, statement in enumerate(statements):
         call = statement.value
         if call.op.name != "tl.tt.dfb_compute":
@@ -366,7 +273,7 @@ def test_gemm_accumulation_rejected(monkeypatch):
 
 def test_double_publication_rejected(monkeypatch):
     mod = lower(monkeypatch, elementwise_program())
-    statements = _core_statements(_slots(mod)["trisc"])
+    statements = _core_statements(functions_by_slot(mod)["trisc"])
     compute = next(i for i, statement in enumerate(statements) if statement.value.op.name == "tl.tt.dfb_compute")
     statements.insert(compute + 1, statements[compute])
     replace_core_statements(mod, "trisc", statements)

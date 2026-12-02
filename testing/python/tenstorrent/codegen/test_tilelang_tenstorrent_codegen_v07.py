@@ -13,8 +13,8 @@ from tilelang.tenstorrent.ttl_codegen.artifact import (
     build_module_metadata,
 )
 from tilelang.tenstorrent.ttl_codegen.bindings import TTLANG_REVISION, load_bindings
-from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_phase2_form import (
-    add_fp32,
+from testing.python.tenstorrent.workloads.elementwise_add import (
+    make_elementwise_add,
 )
 
 
@@ -22,7 +22,8 @@ TARGET = Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
 
 
 def _device_add():
-    return lower_tenstorrent_ir(tvm.IRModule({"main": add_fp32}), TARGET)
+    frontend = make_elementwise_add(32, 32, core_rows=1, dtype="float32")
+    return lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
 
 
 def test_codegen_prepare_trusts_lower_verified_device_ir(monkeypatch):
