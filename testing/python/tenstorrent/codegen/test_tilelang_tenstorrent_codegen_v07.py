@@ -127,6 +127,34 @@ def _device_add():
     return lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
 
 
+def test_real_flash_attention_preserves_intra_tile_broadcast():
+    _real_bindings()
+    from examples.tenstorrent.flash_attn import make_flash_attention
+    from ttl.passmanager import PassManager
+
+    program = make_flash_attention(
+        batch=1,
+        heads=1,
+        seq_q=64,
+        seq_kv=32,
+        head_dim=32,
+        core_q=2,
+        core_bh=1,
+        block_q=32,
+        block_kv=32,
+        accum_dtype="bfloat16",
+    )
+    device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
+    artifact = codegen.build_ttl_without_compile(device, TARGET)
+    assert "ttl.block.broadcast" in artifact.inspect_source()
+    with artifact.context:
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
+        manager.enable_verifier(True)
+        manager.run(artifact.operation)
+        artifact.operation.verify()
+    assert "unary_bcast" in artifact.inspect_source()
+
+
 def test_loop_carried_collection_excludes_local_initializers_in_nested_body():
     from tvm import tirx
     from tilelang.tenstorrent.ttl_codegen.stmt import TTLStatementEmitterMixin

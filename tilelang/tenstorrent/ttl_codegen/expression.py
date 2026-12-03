@@ -51,9 +51,7 @@ def check_expression(expr, scalar_dtype=None):
             "elementwise add, sub, mul and broadcast (ConvertTTLTileOpsToTTKernel.cpp:427,487)"
         )
     if isinstance(expr, tirx.Cast):
-        if dtype in _INTEGER_DTYPES or (
-            str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)
-        ):
+        if dtype in _INTEGER_DTYPES or (str(expr.value.dtype) in _INTEGER_DTYPES and not isinstance(expr.value, tirx.IntImm)):
             raise NotImplementedError("TTL casts involving integer tiles are unsupported")
         check_expression(expr.value, expr.dtype)
     elif type(expr) in _BINARY:
@@ -131,10 +129,7 @@ class ExpressionEmitter:
                     "pinned TT-Lang cannot lower BF16 broadcast in a kernel that requires 32-bit destination registers"
                 )
             operand = self.emit(expr.args[0])
-            target_shape = tuple(int(extent) for extent in self.shape)
-            if tuple(int(extent) for extent in operand.type.shape) == target_shape:
-                # Identity broadcast: the operand already spans the result block.
-                return operand
+            # Equal tile-grid shapes can still require an intra-tile broadcast.
             dims_attr = self.b.ir.DenseI64ArrayAttr.get([int(axis) for axis in expr.args[1:]])
             shape_attr = self.b.ir.DenseI64ArrayAttr.get(self.shape)
             return ttl.block_broadcast(self.tensor_type(expr.dtype), operand, dims_attr, shape_attr)
