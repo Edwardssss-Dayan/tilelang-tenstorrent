@@ -73,8 +73,15 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
 
     emitter = TTLStatementEmitterMixin()
     emitter._reset_transient_state()
-    emitter.loop_states[2] = "state_init"
-    emitter.accumulators[3] = "acc_init"
+
+    class Value(str):
+        type = "tensor"
+
+    emitter.loop_states[2] = Value("state_init")
+    emitter.accumulators[3] = Value("acc_init")
+    emitter.context = object()
+    emitter.entry_block = object()
+    emitter.next_state_cb = 10
     emitter.scalar_values = {"i": "outer_i"}
     emitter.scalar = SimpleNamespace(emit=lambda value: value, index_constant=lambda value: value)
     emitter._loop_carried_bindings = lambda body: (("loop_states", 2), ("accumulators", 3))
@@ -82,7 +89,7 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
 
     def make_loop(lower, upper, step, carried):
         assert (lower, upper, step) == (0, 2, 1)
-        assert carried == ["state_init", "acc_init"]
+        assert carried == []
         return SimpleNamespace(
             body=object(),
             induction_variable="inner_i",
@@ -90,8 +97,36 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
             results=("state_result", "acc_result"),
         )
 
+    class InsertionPoint:
+        def __new__(cls, block):
+            return nullcontext()
+
+        at_block_begin = staticmethod(lambda block: nullcontext())
+
+    waits = []
+
+    def wait(value_type, cb):
+        name = "state" if cb.identifier == 10 else "acc"
+        suffix = "arg" if cb.identifier not in waits else "result"
+        waits.append(cb.identifier)
+        return Value(name + "_" + suffix)
+
     emitter.bindings = SimpleNamespace(
-        ir=SimpleNamespace(InsertionPoint=lambda block: nullcontext()),
+        ir=SimpleNamespace(
+            InsertionPoint=InsertionPoint,
+            RankedTensorType=lambda value: SimpleNamespace(shape=[1, 1], element_type="tile"),
+            UnitAttr=SimpleNamespace(get=lambda context: object()),
+        ),
+        ttl=SimpleNamespace(
+            CircularBufferType=SimpleNamespace(get=lambda *args: "cb"),
+            bind_cb=lambda typ, identifier, **kwargs: SimpleNamespace(identifier=identifier, owner=SimpleNamespace(attributes={})),
+            cb_reserve=lambda *args: object(),
+            store=lambda *args: None,
+            cb_push=lambda *args: None,
+            cb_pop=lambda *args: None,
+            cb_wait=wait,
+            attach_cb=lambda typ, value, cb: value,
+        ),
         arith=SimpleNamespace(addi=lambda left, right: left + right),
         scf=SimpleNamespace(ForOp=make_loop, YieldOp=yields.append),
     )
@@ -100,8 +135,8 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
         assert emitter.scalar_values["i"] == "inner_i"
         assert emitter.loop_states[2] == "state_arg"
         assert emitter.accumulators[3] == "acc_arg"
-        emitter.loop_states[2] = "state_yield"
-        emitter.accumulators[3] = "acc_yield"
+        emitter.loop_states[2] = Value("state_yield")
+        emitter.accumulators[3] = Value("acc_yield")
         emitter.compute_values[5] = "local"
         if fail:
             raise RuntimeError("loop failed")
@@ -115,7 +150,7 @@ def test_loop_restores_scope_and_publishes_only_carried_results(fail):
         assert emitter.accumulators == {3: "acc_init"}
     else:
         emitter.emit_for(statement)
-        assert yields == [["state_yield", "acc_yield"]]
+        assert yields == [[]]
         assert emitter.loop_states == {2: "state_result"}
         assert emitter.accumulators == {3: "acc_result"}
     assert emitter.scalar_values == {"i": "outer_i"}
@@ -350,7 +385,7 @@ def test_collective_codegen_reports_unsupported_dynamic_resource_selection(stora
         codegen.build_ttl_without_compile(device, TARGET)
 
 
-def test_real_current_loop_state_emits_scf_iter_args():
+def test_real_current_loop_state_emits_explicit_dfb_state():
     _real_bindings()
     from testing.python.tenstorrent.lower.test_tilelang_tenstorrent_lower_shared_grid_v04 import (
         make_loop_carried_fragment_update,
@@ -361,7 +396,8 @@ def test_real_current_loop_state_emits_scf_iter_args():
     artifact = codegen.build_ttl_without_compile(device, TARGET)
     source = artifact.inspect_source()
     assert "scf.for" in source
-    assert "iter_args" in source
+    assert "iter_args" not in source
+    assert "ttl.compiler_allocated" in source
     artifact.operation.verify()
 
 
@@ -436,7 +472,8 @@ def test_real_flash_attention_nested_loop_state_codegen(seq_kv):
     )
     device = lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
     artifact = codegen.build_ttl_without_compile(device, TARGET)
-    assert "iter_args" in artifact.inspect_source()
+    assert "iter_args" not in artifact.inspect_source()
+    assert "ttl.compiler_allocated" in artifact.inspect_source()
     artifact.operation.verify()
 
 

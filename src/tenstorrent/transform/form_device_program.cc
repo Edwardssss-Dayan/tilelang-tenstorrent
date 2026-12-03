@@ -282,6 +282,7 @@ struct ResourceVersion {
   int64_t loop_depth{0};
   bool loop_result{false};
   bool pipeline_repeated{false};
+  int64_t recurrence_release_depth{-1};
 };
 
 struct LoopCarriedValuePlan {
@@ -1235,6 +1236,12 @@ private:
       resources_[predecessor].loop_depth =
           std::max(resources_[predecessor].loop_depth, structured_loop_depth_);
       resources_[output].loop_result = true;
+      // The next iteration consumes this generation through the predecessor
+      // stream. Its final release belongs outside the recurrence loop.
+      int64_t &release_depth = resources_[output].recurrence_release_depth;
+      release_depth = release_depth < 0
+                          ? structured_loop_depth_ - 1
+                          : std::min(release_depth, structured_loop_depth_ - 1);
       recurrence_resources.insert(predecessor);
     }
     HoistLoopInvariantWaits(&scope, resource_begin, recurrence_resources);
@@ -1647,6 +1654,9 @@ private:
                            ") escapes to structured depth " +
                            std::to_string(depth));
         const StmtNode *target = stmt.get();
+        if (resources_[id].recurrence_release_depth >= 0)
+          owner_depth = std::min(owner_depth,
+                                 resources_[id].recurrence_release_depth);
         if (owner_depth < depth) {
           if (owner_depth >= static_cast<int64_t>(loop_stack.size()))
             ThrowMalformed("structured DFB release has no enclosing loop");

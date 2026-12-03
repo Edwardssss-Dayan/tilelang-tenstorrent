@@ -40,6 +40,50 @@ def expanded(mod):
     return D.expand_current_device_tables(mod)
 
 
+@pytest.mark.parametrize("kv_blocks", [2, 3])
+def test_flash_row_max_release_preserves_loop_backedge(kv_blocks):
+    from examples.tenstorrent.flash_attn import make_flash_attention
+
+    mod = lower(
+        make_flash_attention(
+            batch=1,
+            heads=1,
+            seq_q=64,
+            seq_kv=32 * kv_blocks,
+            head_dim=32,
+            core_q=2,
+            core_bh=1,
+            accum_dtype="bfloat16",
+        )
+    )
+    function = next(f for f in mod.functions.values() if str(f.attrs["tt.kernel_slot"]) == "trisc")
+    release_depths = []
+
+    def visit(stmt, depth=0):
+        if isinstance(stmt, tirx.For):
+            visit(stmt.body, depth + 1)
+        elif isinstance(stmt, tirx.SeqStmt):
+            for child in stmt.seq:
+                visit(child, depth)
+        elif isinstance(stmt, tirx.SBlockRealize):
+            visit(stmt.block.body, depth)
+        elif isinstance(stmt, tirx.IfThenElse):
+            visit(stmt.then_case, depth)
+            if stmt.else_case is not None:
+                visit(stmt.else_case, depth)
+        elif isinstance(stmt, tirx.Evaluate):
+            call = stmt.value
+            if isinstance(call, tirx.Call) and call.op.name == "tl.tt.dfb_release":
+                operand = call.args[0]
+                if isinstance(operand, tirx.Var) and operand.name.startswith("row_max_shared_"):
+                    release_depths.append(depth)
+
+    visit(function.body)
+    # Replace the old generation each KV iteration; release the final one only
+    # after that loop, still inside the batch/head and query-wave loops.
+    assert release_depths == [3, 2]
+
+
 @T.prim_func
 def point_transfer(A: T.Tensor((32, 32), "float32"), C: T.Tensor((32, 32), "float32")):
     with T.Kernel(2, 1, threads=1) as (x, _y):
@@ -720,11 +764,7 @@ def test_codegen_record_resolver_rejects_sparse_record_indices():
 def test_transport_parameterization_merges_equivalent_reconstructed_prototypes():
     mod = expanded(lower(point_transfer))
     prototype = mod.attrs["tt.transport_table"][0]
-    fields = {
-        name: getattr(prototype, name)
-        for name in inspect.signature(D.PipeDescriptor.__init__).parameters
-        if name != "self"
-    }
+    fields = {name: getattr(prototype, name) for name in inspect.signature(D.PipeDescriptor.__init__).parameters if name != "self"}
     fields.update(
         record_index=1,
         group_begin=list(prototype.group_begin),
@@ -775,11 +815,7 @@ def test_folded_transport_rejects_invalid_contract(field, value, reason):
     mod = lower(point_transfer)
     families = list(mod.attrs["tt.transport_families"])
     family = families[0]
-    fields = {
-        name: getattr(family.prototype, name)
-        for name in inspect.signature(D.PipeDescriptor.__init__).parameters
-        if name != "self"
-    }
+    fields = {name: getattr(family.prototype, name) for name in inspect.signature(D.PipeDescriptor.__init__).parameters if name != "self"}
     fields[field] = value
     families[0] = D.DeviceIRDescriptorFamily(D.PipeDescriptor(**fields), family.positions, family.fields, family.source_parts)
     with pytest.raises(ValueError, match=reason):
@@ -792,9 +828,7 @@ def test_collective_occurrence_contract_matches_dynamic_body(program):
     families = []
     for family in mod.attrs["tt.transport_families"]:
         fields = {
-            name: getattr(family.prototype, name)
-            for name in inspect.signature(D.PipeDescriptor.__init__).parameters
-            if name != "self"
+            name: getattr(family.prototype, name) for name in inspect.signature(D.PipeDescriptor.__init__).parameters if name != "self"
         }
         fields["occurrence_extents"] = [2]
         families.append(D.DeviceIRDescriptorFamily(D.PipeDescriptor(**fields), family.positions, family.fields, family.source_parts))

@@ -168,22 +168,59 @@ class TTLStatementEmitterMixin:
                 kind = "compute loop state" if name == "loop_states" else "accumulator"
                 raise RuntimeError(f"{kind} {identifier} has no initializer")
             carried.append(values[identifier])
-        operation = self.bindings.scf.ForOp(lower, upper, step, carried)
+        state_cbs = []
+        # The pinned TT-Lang materializer uses one block although the next
+        # state is reserved before the old state is consumed. Own that protocol
+        # here so both generations fit and allocation still sees the capacity.
+        for value in carried:
+            tensor_type = self.bindings.ir.RankedTensorType(value.type)
+            cb_type = self.bindings.ttl.CircularBufferType.get(self.context, list(tensor_type.shape), tensor_type.element_type, 2)
+            with self.bindings.ir.InsertionPoint.at_block_begin(self.entry_block):
+                cb = self.bindings.ttl.bind_cb(cb_type, self.next_state_cb, block_count=2)
+                cb.owner.attributes["ttl.compiler_allocated"] = self.bindings.ir.UnitAttr.get(self.context)
+            self.next_state_cb += 1
+            state_cbs.append(cb)
+            reserved = self.bindings.ttl.cb_reserve(value.type, cb)
+            self.bindings.ttl.store(value, reserved)
+            self.bindings.ttl.cb_push(cb)
+        operation = self.bindings.scf.ForOp(lower, upper, step, [])
         previous_scalar = self.scalar_values.get(statement.loop_var)
+        outer_values = set(self.values)
         try:
             with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.body):
                 self.scalar_values[statement.loop_var] = operation.induction_variable
-                for (name, identifier), value in zip(carried_bindings, operation.inner_iter_args, strict=True):
-                    getattr(self, name)[identifier] = value
+                for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
+                    value = self.bindings.ttl.cb_wait(initial.type, cb)
+                    getattr(self, name)[identifier] = self.bindings.ttl.attach_cb(initial.type, value, cb)
                 self.emit_statement(statement.body)
-                self.bindings.scf.YieldOp([getattr(self, name)[identifier] for name, identifier in carried_bindings])
+                # A retained DFB is a loop-backedge value. Close its wait in
+                # this block and republish it; TT-Lang auto-sync otherwise
+                # inserts a pop because it cannot pair an outer-scope release.
+                for identifier in sorted(self.values.keys() - outer_values):
+                    value = self.values[identifier]
+                    cb = self.cbs[identifier]
+                    if int(self.groups[identifier].block_count) < 2:
+                        raise NotImplementedError("loop-carried DFB republishing requires at least two blocks")
+                    reserved = self.bindings.ttl.cb_reserve(value.type, cb)
+                    self.bindings.ttl.store(value, reserved)
+                    self.bindings.ttl.cb_pop(cb)
+                    self.bindings.ttl.cb_push(cb)
+                for (name, identifier), cb in zip(carried_bindings, state_cbs, strict=True):
+                    value = getattr(self, name)[identifier]
+                    reserved = self.bindings.ttl.cb_reserve(value.type, cb)
+                    self.bindings.ttl.store(value, reserved)
+                    self.bindings.ttl.cb_pop(cb)
+                    self.bindings.ttl.cb_push(cb)
+                self.bindings.scf.YieldOp([])
         finally:
             if previous_scalar is None:
                 self.scalar_values.pop(statement.loop_var, None)
             else:
                 self.scalar_values[statement.loop_var] = previous_scalar
-        for (name, identifier), value in zip(carried_bindings, operation.results, strict=True):
-            getattr(self, name)[identifier] = value
+        for (name, identifier), initial, cb in zip(carried_bindings, carried, state_cbs, strict=True):
+            # Also handles zero-trip loops: the initializer remains queued.
+            value = self.bindings.ttl.cb_wait(initial.type, cb)
+            getattr(self, name)[identifier] = self.bindings.ttl.attach_cb(initial.type, value, cb)
 
 
 __all__ = ["TTLStatementEmitterMixin"]
