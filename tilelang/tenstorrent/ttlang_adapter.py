@@ -7,6 +7,7 @@ import hashlib
 import json
 from importlib import metadata as package_metadata
 
+from .contracts import PrecisionPolicy, destination_width_enabled
 from .ttl_codegen.bindings import TTLANG_REVISION, load_bindings
 from .ttl_codegen.artifact import TenstorrentTTLModuleNode
 
@@ -63,7 +64,8 @@ def _compile_prebuilt_module(
     tensor_abi = tuple(tensor_abi)
     module.operation.verify()
 
-    full_fp32_policies = {str(entry[2]) for entry in precision_policy}
+    precision_policy = tuple(PrecisionPolicy(*entry) for entry in precision_policy)
+    full_fp32_policies = {str(entry.matmul_full_fp32) for entry in precision_policy}
     unknown_policies = full_fp32_policies - {"required", "forbidden", "allowed"}
     if unknown_policies:
         raise ValueError("invalid matmul_full_fp32 policy: " + ", ".join(sorted(unknown_policies)))
@@ -99,8 +101,7 @@ def _compile_prebuilt_module(
     manager = ttl_api.PassManager.parse(
         # The pinned LLVM form-expressions rewrite indexes duplicate operands
         # incorrectly. EmitC translation also accepts the unformed operations.
-        f"builtin.module(ttl-to-ttkernel-pipeline{{{option_string}}},"
-        "lower-affine,convert-ttkernel-to-emitc,canonicalize)",
+        f"builtin.module(ttl-to-ttkernel-pipeline{{{option_string}}},lower-affine,convert-ttkernel-to-emitc,canonicalize)",
         context=module.context,
     )
     manager.enable_verifier(True)
@@ -109,19 +110,14 @@ def _compile_prebuilt_module(
     module.operation.verify()
 
     compute_kernels = [name for name, thread_type in ttl_api.get_ttkernel_names(module) if thread_type == "compute"]
-    for _symbol, destination_width, full_fp32_policy in precision_policy:
-        expected_width = {
-            "bits16_required": False,
-            "bits32_required": True,
-            "unconstrained": None,
-        }.get(str(destination_width))
-        if expected_width is None and str(destination_width) != "unconstrained":
-            raise ValueError(f"invalid destination-width policy {destination_width!r}")
+    for policy in precision_policy:
+        destination_width = policy.destination_width
+        expected_width = destination_width_enabled(destination_width)
         for kernel_name in compute_kernels:
             resolved_width = ttl_api._get_kernel_bool_attr(module, kernel_name, "fp32_dest_acc_en")
             if expected_width is not None and resolved_width != expected_width:
                 raise RuntimeError(f"TT-Lang resolved fp32_dest_acc_en={resolved_width} for {kernel_name!r}, violating {destination_width}")
-            if str(full_fp32_policy) == "forbidden" and resolved_width:
+            if str(policy.matmul_full_fp32) == "forbidden" and resolved_width:
                 raise RuntimeError(f"TT-Lang enabled a 32-bit matmul destination for {kernel_name!r} despite matmul_full_fp32=forbidden")
 
     pipe_sync_semaphore_count = ttl_api._extract_pipe_sync_semaphore_count(module)

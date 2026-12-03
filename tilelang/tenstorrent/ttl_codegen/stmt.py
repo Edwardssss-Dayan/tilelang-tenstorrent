@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
-from copy import copy
+from contextlib import contextmanager
 
 from tvm import tirx
 
 
+_TRANSIENT_STATE_FACTORIES = {
+    "reserved": dict,
+    "values": dict,
+    "pending_copies": dict,
+    "pending_pipe_copies": dict,
+    "completed_pipe_transfers": set,
+    "assembled": dict,
+    "compute_values": dict,
+    "loop_states": dict,
+    "accumulators": dict,
+}
+
+
 class TTLStatementEmitterMixin:
+    def _reset_transient_state(self) -> None:
+        for name, factory in _TRANSIENT_STATE_FACTORIES.items():
+            setattr(self, name, factory())
+
     def emit_statement(self, statement) -> None:
         if isinstance(statement, tirx.SeqStmt):
             for child in statement.seq:
@@ -60,7 +77,10 @@ class TTLStatementEmitterMixin:
         if len(pipe_net_ids) != 1:
             raise NotImplementedError("TTL PipeNet stream regions currently require exactly one static PipeNet")
         pipe_net_id = pipe_net_ids[0]
-        records = self.pipenet_attributes[pipe_net_id]
+        try:
+            records = self.pipenet_attributes[pipe_net_id]
+        except KeyError as error:
+            raise RuntimeError(f"Device communication region references missing PipeNet {pipe_net_id}") from error
         if role == "source":
             operation = self.bindings.ttl.pipenet_foreach_src(records)
             pipe_type = self.bindings.ttl.SelectedPipeSrcType.get(self.context)
@@ -71,38 +91,26 @@ class TTLStatementEmitterMixin:
             raise ValueError(f"invalid Device communication role {role!r}")
         region_block = self.bindings.ir.Block.create_at_start(operation.body, [pipe_type])
         previous_pipe, previous_net = self.selected_pipe, self.selected_pipe_net
-        with self.bindings.ir.InsertionPoint(region_block):
-            self.selected_pipe = region_block.arguments[0]
-            self.selected_pipe_net = pipe_net_id
-            self.emit_statement(block.body)
-            self.bindings.ttl.yield_([])
-        self.selected_pipe, self.selected_pipe_net = previous_pipe, previous_net
+        try:
+            with self.bindings.ir.InsertionPoint(region_block):
+                self.selected_pipe = region_block.arguments[0]
+                self.selected_pipe_net = pipe_net_id
+                self.emit_statement(block.body)
+                self.bindings.ttl.yield_([])
+        finally:
+            self.selected_pipe, self.selected_pipe_net = previous_pipe, previous_net
 
-    def _snapshot_transient_state(self):
-        return (
-            copy(self.reserved),
-            copy(self.values),
-            copy(self.pending_copies),
-            copy(self.pending_pipe_copies),
-            copy(self.completed_pipe_transfers),
-            copy(self.assembled),
-            copy(self.compute_values),
-            copy(self.loop_states),
-            copy(self.accumulators),
-        )
-
-    def _restore_transient_state(self, snapshot) -> None:
-        (
-            self.reserved,
-            self.values,
-            self.pending_copies,
-            self.pending_pipe_copies,
-            self.completed_pipe_transfers,
-            self.assembled,
-            self.compute_values,
-            self.loop_states,
-            self.accumulators,
-        ) = snapshot
+    @contextmanager
+    def _isolated_transient_state(self):
+        """Fork bookkeeping containers, not SSA values; this does not roll back IR."""
+        outer = {name: getattr(self, name) for name in _TRANSIENT_STATE_FACTORIES}
+        try:
+            for name, value in outer.items():
+                setattr(self, name, value.copy())
+            yield
+        finally:
+            for name, value in outer.items():
+                setattr(self, name, value)
 
     def emit_if(self, statement) -> None:
         condition = self.scalar.emit(statement.condition)
@@ -111,102 +119,71 @@ class TTLStatementEmitterMixin:
             results_=[],
             has_else=statement.else_case is not None,
         )
-        snapshot = self._snapshot_transient_state()
-        with self.bindings.ir.InsertionPoint(operation.then_block):
+        with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.then_block):
             self.emit_statement(statement.then_case)
             self.bindings.scf.YieldOp([])
-        self._restore_transient_state(snapshot)
         if statement.else_case is not None:
-            with self.bindings.ir.InsertionPoint(operation.else_block):
+            with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.else_block):
                 self.emit_statement(statement.else_case)
                 self.bindings.scf.YieldOp([])
-            self._restore_transient_state(snapshot)
 
-    def _loop_state_ids(self, body) -> tuple[int, ...]:
-        result = set()
-        initialized = set()
+    def _loop_carried_bindings(self, body) -> tuple[tuple[str, int], ...]:
+        states = set()
+        initialized_states = set()
+        accumulators = set()
+        initialized_accumulators = set()
 
         def visit(node):
             if not isinstance(node, tirx.Call) or not hasattr(node.op, "name"):
                 return
-            if str(node.op.name) == "tl.tt.compute_value_state_init":
-                initialized.add(self.resource_id(node.args[0], "tl.tt.compute_state_ref"))
-                return
-            if str(node.op.name) not in (
+            name = str(node.op.name)
+            if name == "tl.tt.compute_value_state_init":
+                initialized_states.add(self.resource_id(node.args[0], "tl.tt.compute_state_ref"))
+            elif name in (
                 "tl.tt.compute_value_state_input",
                 "tl.tt.compute_value_state_yield",
             ):
-                return
-            position = 1 if str(node.op.name).endswith("_input") else 0
-            result.add(
-                self.resource_id(
-                    node.args[position],
-                    "tl.tt.compute_state_ref",
-                )
-            )
+                position = 1 if name.endswith("_input") else 0
+                states.add(self.resource_id(node.args[position], "tl.tt.compute_state_ref"))
+            elif name == "tl.tt.accumulator_init":
+                initialized_accumulators.add(self.resource_id(node.args[0], "tl.tt.accumulator_ref"))
+            elif name == "tl.tt.gemm_update":
+                accumulators.add(self.resource_id(node.args[2], "tl.tt.accumulator_ref"))
 
         tirx.stmt_functor.post_order_visit(body, visit)
-        # Nested loops may update an outer state, but a state initialized inside
-        # this body is local to this iteration, not an incoming iter_arg.
-        return tuple(sorted(result - initialized))
-
-    def _loop_accumulator_ids(self, body) -> tuple[int, ...]:
-        result = set()
-        initialized = set()
-
-        def visit(node):
-            if isinstance(node, tirx.Call) and str(node.op.name) == "tl.tt.accumulator_init":
-                initialized.add(self.resource_id(node.args[0], "tl.tt.accumulator_ref"))
-            if isinstance(node, tirx.Call) and str(node.op.name) == "tl.tt.gemm_update":
-                result.add(
-                    self.resource_id(
-                        node.args[2],
-                        "tl.tt.accumulator_ref",
-                    )
-                )
-
-        tirx.stmt_functor.post_order_visit(body, visit)
-        return tuple(sorted(result - initialized))
+        # Include outer state updated by nested loops, but not iteration-local initializers.
+        return tuple(("loop_states", identifier) for identifier in sorted(states - initialized_states)) + tuple(
+            ("accumulators", identifier) for identifier in sorted(accumulators - initialized_accumulators)
+        )
 
     def emit_for(self, statement) -> None:
         lower = self.scalar.emit(statement.min)
         upper = self.bindings.arith.addi(lower, self.scalar.emit(statement.extent))
         step = self.scalar.index_constant(1)
-        state_ids = self._loop_state_ids(statement.body)
-        accumulator_ids = self._loop_accumulator_ids(statement.body)
+        carried_bindings = self._loop_carried_bindings(statement.body)
         carried = []
-        for identifier in state_ids:
-            if identifier not in self.loop_states:
-                raise RuntimeError(f"compute loop state {identifier} has no initializer")
-            carried.append(self.loop_states[identifier])
-        for identifier in accumulator_ids:
-            if identifier not in self.accumulators:
-                raise RuntimeError(f"accumulator {identifier} has no initializer")
-            carried.append(self.accumulators[identifier])
+        for name, identifier in carried_bindings:
+            values = getattr(self, name)
+            if identifier not in values:
+                kind = "compute loop state" if name == "loop_states" else "accumulator"
+                raise RuntimeError(f"{kind} {identifier} has no initializer")
+            carried.append(values[identifier])
         operation = self.bindings.scf.ForOp(lower, upper, step, carried)
-        transient = self._snapshot_transient_state()
         previous_scalar = self.scalar_values.get(statement.loop_var)
-        with self.bindings.ir.InsertionPoint(operation.body):
-            self.scalar_values[statement.loop_var] = operation.induction_variable
-            inner = iter(operation.inner_iter_args)
-            for identifier in state_ids:
-                self.loop_states[identifier] = next(inner)
-            for identifier in accumulator_ids:
-                self.accumulators[identifier] = next(inner)
-            self.emit_statement(statement.body)
-            yields = [self.loop_states[identifier] for identifier in state_ids]
-            yields.extend(self.accumulators[identifier] for identifier in accumulator_ids)
-            self.bindings.scf.YieldOp(yields)
-        self._restore_transient_state(transient)
-        if previous_scalar is None:
-            self.scalar_values.pop(statement.loop_var, None)
-        else:
-            self.scalar_values[statement.loop_var] = previous_scalar
-        results = iter(operation.results)
-        for identifier in state_ids:
-            self.loop_states[identifier] = next(results)
-        for identifier in accumulator_ids:
-            self.accumulators[identifier] = next(results)
+        try:
+            with self._isolated_transient_state(), self.bindings.ir.InsertionPoint(operation.body):
+                self.scalar_values[statement.loop_var] = operation.induction_variable
+                for (name, identifier), value in zip(carried_bindings, operation.inner_iter_args, strict=True):
+                    getattr(self, name)[identifier] = value
+                self.emit_statement(statement.body)
+                self.bindings.scf.YieldOp([getattr(self, name)[identifier] for name, identifier in carried_bindings])
+        finally:
+            if previous_scalar is None:
+                self.scalar_values.pop(statement.loop_var, None)
+            else:
+                self.scalar_values[statement.loop_var] = previous_scalar
+        for (name, identifier), value in zip(carried_bindings, operation.results, strict=True):
+            getattr(self, name)[identifier] = value
 
 
 __all__ = ["TTLStatementEmitterMixin"]

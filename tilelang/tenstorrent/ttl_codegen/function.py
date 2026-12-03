@@ -99,15 +99,7 @@ class TTLFunctionEmitter(TTLStatementEmitterMixin):
         self.tensor_arguments = dict(zip(indices, block.arguments))
         self.scalar_values = {}
         self.cbs = {}
-        self.reserved = {}
-        self.values = {}
-        self.pending_copies = {}
-        self.pending_pipe_copies = {}
-        self.completed_pipe_transfers = set()
-        self.assembled = {}
-        self.compute_values = {}
-        self.loop_states = {}
-        self.accumulators = {}
+        self._reset_transient_state()
         self.selected_pipe = None
         self.selected_pipe_net = None
 

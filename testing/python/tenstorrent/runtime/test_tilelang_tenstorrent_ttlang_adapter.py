@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from tilelang.tenstorrent import ttlang_adapter
+from tilelang.tenstorrent.contracts import PrecisionPolicy
+from tilelang.tenstorrent.ttl_codegen.attributes import fp32_destination
 
 
 class _Operation:
@@ -155,4 +157,43 @@ def test_prebuilt_module_compile_checks_resolved_destination_width():
             target_arch="blackhole",
             compiler_options=_compiler_options(),
             precision_policy=(("compute", "bits32_required", "allowed"),),
+        )
+
+
+@pytest.mark.parametrize("width, resolved", [("bits16_required", False), ("bits32_required", True), ("unconstrained", True)])
+def test_named_precision_policy_matches_attribute_mapping(width, resolved):
+    ttl_api, _, _, calls = _fake_ttl_api()
+    ttl_api._get_kernel_bool_attr = lambda *_args: resolved
+    policy = PrecisionPolicy("compute", width, "allowed")
+    expected = fp32_destination(policy)
+    assert expected is None or expected == resolved
+    assert (
+        ttlang_adapter._compile_prebuilt_module(
+            ttl_api,
+            _Module(),
+            tensor_abi=(),
+            grid=(1, 1),
+            target_arch="blackhole",
+            compiler_options=_compiler_options(),
+            precision_policy=(policy,),
+        )
+        == "compiled"
+    )
+    assert len(calls) == 1
+
+
+def test_invalid_destination_width_is_rejected_by_both_consumers():
+    policy = PrecisionPolicy("compute", "invalid", "allowed")
+    with pytest.raises(ValueError, match="destination width"):
+        fp32_destination(policy)
+    ttl_api, *_ = _fake_ttl_api()
+    with pytest.raises(ValueError, match="destination width"):
+        ttlang_adapter._compile_prebuilt_module(
+            ttl_api,
+            _Module(),
+            tensor_abi=(),
+            grid=(1, 1),
+            target_arch="blackhole",
+            compiler_options=_compiler_options(),
+            precision_policy=(policy,),
         )

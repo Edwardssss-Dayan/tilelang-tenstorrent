@@ -2,6 +2,23 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
+
+class PrecisionPolicy(NamedTuple):
+    kernel_symbol: str
+    destination_width: str
+    matmul_full_fp32: str
+
+
+def destination_width_enabled(width: str) -> bool | None:
+    """Map the logical DST requirement without importing compiler bindings."""
+    values = {"unconstrained": None, "bits16_required": False, "bits32_required": True}
+    try:
+        return values[str(width)]
+    except KeyError as error:
+        raise ValueError(f"Invalid verified Tenstorrent destination width {width!r}") from error
+
 
 TARGET_KIND = "tenstorrent"
 SUPPORTED_ARCHITECTURES = ("wormhole_b0", "blackhole")

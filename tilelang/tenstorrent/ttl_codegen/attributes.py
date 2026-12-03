@@ -1,16 +1,11 @@
 """Map verified logical requirements to concrete TTL kernel attributes."""
 
+from ..contracts import destination_width_enabled
+
 
 def fp32_destination(requirements):
     """Return None when Lower deliberately left destination width unconstrained."""
-    width = str(requirements.destination_width)
-    if width == "unconstrained":
-        return None
-    if width == "bits16_required":
-        return False
-    if width == "bits32_required":
-        return True
-    raise ValueError(f"Invalid verified Tenstorrent destination width {width!r}")
+    return destination_width_enabled(str(requirements.destination_width))
 
 
 def attach_function_attributes(bindings, ctx, operation, function, module, dfb_count):

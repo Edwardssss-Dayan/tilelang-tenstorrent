@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,9 +23,142 @@ from testing.python.tenstorrent.workloads.elementwise_add import (
 TARGET = Target({"kind": "tenstorrent", "arch": "wormhole_b0"})
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_if_transient_state_isolated_across_nested_branches(fail):
+    from tilelang.tenstorrent.ttl_codegen.stmt import TTLStatementEmitterMixin
+
+    emitter = TTLStatementEmitterMixin()
+    emitter._reset_transient_state()
+    original = object()
+    emitter.compute_values[0] = original
+    outer_values = emitter.compute_values
+    outer_transfers = emitter.completed_pipe_transfers
+    emitter.scalar = SimpleNamespace(emit=lambda value: value)
+    emitter.bindings = SimpleNamespace(
+        ir=SimpleNamespace(InsertionPoint=lambda block: nullcontext()),
+        scf=SimpleNamespace(
+            IfOp=lambda **kwargs: SimpleNamespace(then_block=object(), else_block=object()),
+            YieldOp=lambda values: None,
+        ),
+    )
+    nested = SimpleNamespace(condition=True, then_case="nested_then", else_case="nested_else")
+
+    def emit(branch):
+        assert emitter.compute_values == {0: original}
+        assert not emitter.completed_pipe_transfers
+        if branch == "then":
+            emitter.emit_if(nested)
+            assert emitter.compute_values == {0: original}
+        emitter.compute_values[1] = branch
+        emitter.completed_pipe_transfers.add(branch)
+        if fail and branch == "else":
+            raise RuntimeError("branch failed")
+
+    emitter.emit_statement = emit
+    statement = SimpleNamespace(condition=True, then_case="then", else_case="else")
+    if fail:
+        with pytest.raises(RuntimeError, match="branch failed"):
+            emitter.emit_if(statement)
+    else:
+        emitter.emit_if(statement)
+    assert emitter.compute_values is outer_values
+    assert emitter.compute_values == {0: original}
+    assert emitter.completed_pipe_transfers is outer_transfers
+    assert not emitter.completed_pipe_transfers
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_loop_restores_scope_and_publishes_only_carried_results(fail):
+    from tilelang.tenstorrent.ttl_codegen.stmt import TTLStatementEmitterMixin
+
+    emitter = TTLStatementEmitterMixin()
+    emitter._reset_transient_state()
+    emitter.loop_states[2] = "state_init"
+    emitter.accumulators[3] = "acc_init"
+    emitter.scalar_values = {"i": "outer_i"}
+    emitter.scalar = SimpleNamespace(emit=lambda value: value, index_constant=lambda value: value)
+    emitter._loop_carried_bindings = lambda body: (("loop_states", 2), ("accumulators", 3))
+    yields = []
+
+    def make_loop(lower, upper, step, carried):
+        assert (lower, upper, step) == (0, 2, 1)
+        assert carried == ["state_init", "acc_init"]
+        return SimpleNamespace(
+            body=object(),
+            induction_variable="inner_i",
+            inner_iter_args=("state_arg", "acc_arg"),
+            results=("state_result", "acc_result"),
+        )
+
+    emitter.bindings = SimpleNamespace(
+        ir=SimpleNamespace(InsertionPoint=lambda block: nullcontext()),
+        arith=SimpleNamespace(addi=lambda left, right: left + right),
+        scf=SimpleNamespace(ForOp=make_loop, YieldOp=yields.append),
+    )
+
+    def emit(body):
+        assert emitter.scalar_values["i"] == "inner_i"
+        assert emitter.loop_states[2] == "state_arg"
+        assert emitter.accumulators[3] == "acc_arg"
+        emitter.loop_states[2] = "state_yield"
+        emitter.accumulators[3] = "acc_yield"
+        emitter.compute_values[5] = "local"
+        if fail:
+            raise RuntimeError("loop failed")
+
+    emitter.emit_statement = emit
+    statement = SimpleNamespace(min=0, extent=2, loop_var="i", body=object())
+    if fail:
+        with pytest.raises(RuntimeError, match="loop failed"):
+            emitter.emit_for(statement)
+        assert emitter.loop_states == {2: "state_init"}
+        assert emitter.accumulators == {3: "acc_init"}
+    else:
+        emitter.emit_for(statement)
+        assert yields == [["state_yield", "acc_yield"]]
+        assert emitter.loop_states == {2: "state_result"}
+        assert emitter.accumulators == {3: "acc_result"}
+    assert emitter.scalar_values == {"i": "outer_i"}
+    assert not emitter.compute_values
+
+
 def _device_add():
     frontend = make_elementwise_add(32, 32, core_rows=1, dtype="float32")
     return lower_tenstorrent_ir(tvm.IRModule({"main": frontend}), TARGET)
+
+
+def test_loop_carried_collection_excludes_local_initializers_in_nested_body():
+    from tvm import tirx
+    from tilelang.tenstorrent.ttl_codegen.stmt import TTLStatementEmitterMixin
+
+    emitter = TTLStatementEmitterMixin()
+    emitter.resource_id = lambda operand, kind: int(operand)
+
+    def call(name, *args):
+        return tirx.Evaluate(tirx.Call("handle", tvm.ir.Op.get("tl.tt." + name), [tirx.IntImm("int32", arg) for arg in args]))
+
+    body = tirx.SeqStmt(
+        [
+            call("compute_value_state_init", 5, 0),
+            call("compute_value_state_input", 0, 5),
+            call("accumulator_init", 7),
+            call("gemm_update", 0, 0, 7),
+            tirx.For(
+                tirx.Var("j", "int32"),
+                0,
+                2,
+                tirx.ForKind.SERIAL,
+                tirx.SeqStmt(
+                    [
+                        call("compute_value_state_yield", 3, 0),
+                        call("compute_value_state_input", 0, 1),
+                        call("gemm_update", 0, 0, 4),
+                    ]
+                ),
+            ),
+        ]
+    )
+    assert emitter._loop_carried_bindings(body) == (("loop_states", 1), ("loop_states", 3), ("accumulators", 4))
 
 
 def test_codegen_prepare_trusts_lower_verified_device_ir(monkeypatch):
@@ -169,9 +304,7 @@ def test_real_bfp_communication_compiles(storage_format, route):
     device = lower_tenstorrent_ir(tvm.IRModule({"main": program}), TARGET)
     artifact = codegen.build_ttl_without_compile(device, TARGET)
     with artifact.context:
-        manager = PassManager.parse(
-            "builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context
-        )
+        manager = PassManager.parse("builtin.module(ttl-to-ttkernel-pipeline{lower-to-emitc=false})", context=artifact.context)
         manager.enable_verifier(True)
         manager.run(artifact.operation)
         artifact.operation.verify()

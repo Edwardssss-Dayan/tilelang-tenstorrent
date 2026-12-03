@@ -13,7 +13,7 @@ from typing import Any
 
 from tilelang import tvm
 
-from ..contracts import TTLANG_REFERENCE_COMMIT
+from ..contracts import PrecisionPolicy, TTLANG_REFERENCE_COMMIT
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +34,7 @@ class TTLModuleMetadata:
     target_arch: str
     launch_grid: tuple[int, int]
     tensor_abi: tuple[TensorABI, ...]
-    precision_policy: tuple[tuple[str, str, str], ...]
+    precision_policy: tuple[PrecisionPolicy, ...]
     contract_digest: str
     dependency_revisions: tuple[tuple[str, str], ...]
     source_map_summary: tuple[tuple[str, str, int, int], ...]
@@ -81,7 +81,7 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
         if requirements is None:
             continue
         precision.append(
-            (
+            PrecisionPolicy(
                 str(function.attrs["global_symbol"]),
                 str(requirements.destination_width),
                 str(requirements.matmul_full_fp32),
@@ -109,6 +109,8 @@ def build_module_metadata(device_mod) -> TTLModuleMetadata:
 def _codegen_build_digest() -> str:
     directory = Path(__file__).resolve().parent
     digest = hashlib.sha256()
+    digest.update(b"contracts.py")
+    digest.update((directory.parent / "contracts.py").read_bytes())
     for name in (
         "artifact.py",
         "attributes.py",
